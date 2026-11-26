@@ -1,0 +1,472 @@
+syntax = "proto3";
+
+package kevin.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Host daemon control plane exposed exclusively over a local Unix domain socket.
+service KevinDaemon {
+  // Lifecycle (LC-1..LC-8)
+  rpc CreateSession(CreateSessionRequest) returns (SessionInfo);
+  rpc GetSession(SessionIdRequest) returns (SessionInfo);
+  rpc ListSessions(ListSessionsRequest) returns (ListSessionsResponse);
+  rpc TerminateSession(SessionIdRequest) returns (TerminateSessionResponse);
+  rpc PauseSession(SessionIdRequest) returns (SessionInfo);
+  rpc ResumeSession(SessionIdRequest) returns (SessionInfo);
+  rpc SnapshotSession(SnapshotSessionRequest) returns (stream OperationProgress);
+  rpc RestoreSession(RestoreSessionRequest) returns (stream OperationProgress);
+  rpc ForkSnapshot(ForkSnapshotRequest) returns (stream OperationProgress);
+
+  // Computer-use surface (CU-1..CU-6)
+  rpc Screenshot(ScreenshotRequest) returns (ScreenshotResponse);
+  rpc Act(ActRequest) returns (ActResponse);
+  rpc WaitForSettle(WaitForSettleRequest) returns (WaitResponse);
+  rpc WaitForWindowTitle(WaitForWindowTitleRequest) returns (WaitResponse);
+  rpc ReadClipboard(SessionIdRequest) returns (ClipboardData);
+  rpc WriteClipboard(WriteClipboardRequest) returns (Empty);
+
+  // Browser surface (BR-1..BR-4)
+  rpc GetBrowserInfo(SessionIdRequest) returns (BrowserInfo);
+  rpc RestartBrowser(RestartBrowserRequest) returns (BrowserInfo);
+
+  // Shell & filesystem (SH-1..SH-3)
+  rpc Exec(ExecRequest) returns (ExecResponse);
+  rpc ExecStream(stream ExecStreamInput) returns (stream ExecStreamOutput);
+  rpc ReadFile(ReadFileRequest) returns (FileBytesResponse);
+  rpc WriteFile(WriteFileRequest) returns (Empty);
+  rpc ListDir(ListDirRequest) returns (ListDirResponse);
+  rpc DeleteFile(DeleteFileRequest) returns (Empty);
+  rpc DownloadFile(ReadFileRequest) returns (stream FileChunk);
+  rpc UploadFile(stream UploadFileChunk) returns (Empty);
+
+  // Live view & takeover (LV-1..LV-3)
+  rpc CreateLiveView(CreateLiveViewRequest) returns (LiveViewInfo);
+  rpc RevokeLiveView(RevokeLiveViewRequest) returns (Empty);
+  rpc ReleaseControl(SessionIdRequest) returns (Empty);
+
+  // Persistent profiles (ST-1..ST-3)
+  rpc ListProfiles(ListProfilesRequest) returns (ListProfilesResponse);
+  rpc DeleteProfile(ProfileIdRequest) returns (Empty);
+  rpc ExportProfile(ProfileIdRequest) returns (stream FileChunk);
+
+  // Observability (OB-1..OB-3)
+  rpc StreamEvents(SessionIdRequest) returns (stream SessionEvent);
+  rpc GetArtifacts(SessionIdRequest) returns (SessionArtifacts);
+
+  // Warm pool management (LC-4)
+  rpc ConfigureWarmPool(WarmPoolConfigRequest) returns (WarmPoolStatus);
+  rpc GetWarmPoolStatus(Empty) returns (WarmPoolStatus);
+}
+
+message Empty {}
+
+message SessionIdRequest {
+  string session_id = 1;
+}
+
+message Resolution {
+  uint32 width = 1;
+  uint32 height = 2;
+}
+
+enum ProxyScheme {
+  PROXY_SCHEME_UNSPECIFIED = 0;
+  PROXY_SCHEME_HTTP = 1;
+  PROXY_SCHEME_SOCKS5 = 2;
+}
+
+message ProxyConfig {
+  ProxyScheme scheme = 1;
+  string host = 2;
+  uint32 port = 3;
+  string username = 4;
+  string password = 5;
+  string timezone = 6;
+  string locale = 7;
+}
+
+message RecordingConfig {
+  bool video_mp4 = 1;
+  bool screenshot_per_action = 2;
+}
+
+message CreateSessionRequest {
+  string image = 1;
+  uint32 vcpus = 2;
+  uint32 memory_mib = 3;
+  uint32 disk_mib = 4;
+  Resolution resolution = 5;
+  uint64 ttl_secs = 6;
+  ProxyConfig proxy = 7;
+  string profile_id = 8;
+  bool use_warm_pool = 9;
+  RecordingConfig recording = 10;
+}
+
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  SESSION_STATE_STARTING = 1;
+  SESSION_STATE_RUNNING = 2;
+  SESSION_STATE_PAUSED = 3;
+  SESSION_STATE_TERMINATED = 4;
+}
+
+message SessionInfo {
+  string session_id = 1;
+  string image = 2;
+  string kernel = 3;
+  SessionState state = 4;
+  uint32 vcpus = 5;
+  uint32 memory_mib = 6;
+  Resolution resolution = 7;
+  string profile_id = 8;
+  bool from_warm_pool = 9;
+  bool human_in_control = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp expires_at = 12;
+}
+
+message ListSessionsRequest {
+  bool include_terminated = 1;
+}
+
+message ListSessionsResponse {
+  repeated SessionInfo sessions = 1;
+}
+
+message TerminateSessionResponse {
+  bool already_terminated = 1;
+}
+
+message SnapshotSessionRequest {
+  string session_id = 1;
+  bool diff = 2;
+  string label = 3;
+}
+
+message RestoreSessionRequest {
+  string snapshot_id = 1;
+  uint64 ttl_secs = 2;
+  ProxyConfig proxy = 3;
+  RecordingConfig recording = 4;
+}
+
+message ForkSnapshotRequest {
+  string snapshot_id = 1;
+  uint32 count = 2;
+  uint64 ttl_secs = 3;
+  ProxyConfig proxy = 4;
+  RecordingConfig recording = 5;
+}
+
+message OperationProgress {
+  string operation_id = 1;
+  string stage = 2;
+  uint32 percent = 3;
+  bool done = 4;
+  string snapshot_id = 5;
+  repeated SessionInfo sessions = 6;
+}
+
+enum ImageFormat {
+  IMAGE_FORMAT_UNSPECIFIED = 0;
+  IMAGE_FORMAT_PNG = 1;
+  IMAGE_FORMAT_JPEG = 2;
+}
+
+message Rect {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message ScreenshotRequest {
+  string session_id = 1;
+  ImageFormat format = 2;
+  uint32 jpeg_quality = 3;
+  Rect region = 4;
+  Resolution downscale = 5;
+}
+
+message ScreenshotResponse {
+  bytes data = 1;
+  ImageFormat format = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  string artifact_path = 5;
+}
+
+enum MouseButton {
+  MOUSE_BUTTON_UNSPECIFIED = 0;
+  MOUSE_BUTTON_LEFT = 1;
+  MOUSE_BUTTON_RIGHT = 2;
+  MOUSE_BUTTON_MIDDLE = 3;
+}
+
+message ActRequest {
+  string session_id = 1;
+  oneof action {
+    MouseMoveAction mouse_move = 2;
+    MouseClickAction mouse_click = 3;
+    MouseDragAction mouse_drag = 4;
+    MouseScrollAction mouse_scroll = 5;
+    KeyAction key = 6;
+    TypeTextAction type_text = 7;
+    CursorPositionAction cursor_position = 8;
+    WaitAction wait = 9;
+    ScreenshotAction screenshot = 10;
+  }
+}
+
+message MouseMoveAction {
+  uint32 x = 1;
+  uint32 y = 2;
+}
+
+message MouseClickAction {
+  MouseButton button = 1;
+  uint32 clicks = 2;
+  optional uint32 x = 3;
+  optional uint32 y = 4;
+}
+
+message MouseDragAction {
+  uint32 start_x = 1;
+  uint32 start_y = 2;
+  uint32 end_x = 3;
+  uint32 end_y = 4;
+}
+
+message MouseScrollAction {
+  uint32 x = 1;
+  uint32 y = 2;
+  int32 delta_x = 3;
+  int32 delta_y = 4;
+}
+
+message KeyAction {
+  string chord = 1;
+}
+
+message TypeTextAction {
+  string text = 1;
+  uint32 delay_ms = 2;
+}
+
+message CursorPositionAction {}
+
+message WaitAction {
+  uint64 duration_ms = 1;
+}
+
+message ScreenshotAction {}
+
+message ActResponse {
+  uint32 cursor_x = 1;
+  uint32 cursor_y = 2;
+  ScreenshotResponse screenshot = 3;
+  uint64 event_seq = 4;
+}
+
+message WaitForSettleRequest {
+  string session_id = 1;
+  uint64 quiet_ms = 2;
+  uint64 timeout_ms = 3;
+}
+
+message WaitForWindowTitleRequest {
+  string session_id = 1;
+  string substring = 2;
+  uint64 timeout_ms = 3;
+}
+
+message WaitResponse {
+  bool matched = 1;
+  string window_title = 2;
+  uint64 elapsed_ms = 3;
+}
+
+message ClipboardData {
+  string text = 1;
+}
+
+message WriteClipboardRequest {
+  string session_id = 1;
+  string text = 2;
+}
+
+message BrowserInfo {
+  string cdp_ws_url = 1;
+  string cdp_http_url = 2;
+  string downloads_dir = 3;
+}
+
+message RestartBrowserRequest {
+  string session_id = 1;
+  string start_url = 2;
+}
+
+message EnvVar {
+  string key = 1;
+  string value = 2;
+}
+
+message ExecRequest {
+  string session_id = 1;
+  repeated string argv = 2;
+  repeated EnvVar env = 3;
+  string cwd = 4;
+  uint64 timeout_ms = 5;
+}
+
+message ExecResponse {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  bool timed_out = 4;
+}
+
+message ExecStreamInput {
+  oneof payload {
+    ExecRequest start = 1;
+    bytes stdin_chunk = 2;
+    bool close_stdin = 3;
+    int32 signal = 4;
+  }
+}
+
+message ExecStreamOutput {
+  oneof payload {
+    bytes stdout_chunk = 1;
+    bytes stderr_chunk = 2;
+    int32 exit_code = 3;
+  }
+}
+
+message ReadFileRequest {
+  string session_id = 1;
+  string path = 2;
+}
+
+message FileBytesResponse {
+  bytes data = 1;
+}
+
+message WriteFileRequest {
+  string session_id = 1;
+  string path = 2;
+  bytes data = 3;
+  uint32 mode = 4;
+}
+
+message ListDirRequest {
+  string session_id = 1;
+  string path = 2;
+}
+
+message DirEntry {
+  string name = 1;
+  bool is_dir = 2;
+  uint64 size_bytes = 3;
+  uint32 mode = 4;
+}
+
+message ListDirResponse {
+  repeated DirEntry entries = 1;
+}
+
+message DeleteFileRequest {
+  string session_id = 1;
+  string path = 2;
+  bool recursive = 3;
+}
+
+message FileChunk {
+  bytes data = 1;
+}
+
+message UploadFileChunk {
+  string session_id = 1;
+  string path = 2;
+  uint32 mode = 3;
+  bytes data = 4;
+}
+
+message CreateLiveViewRequest {
+  string session_id = 1;
+  bool interactive = 2;
+  uint64 ttl_secs = 3;
+}
+
+message LiveViewInfo {
+  string token_id = 1;
+  string ws_url = 2;
+  bool interactive = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message RevokeLiveViewRequest {
+  string session_id = 1;
+  string token_id = 2;
+}
+
+message ListProfilesRequest {}
+
+message ProfileInfo {
+  string profile_id = 1;
+  uint64 size_bytes = 2;
+  bool encrypted = 3;
+  string leased_by_session = 4;
+  google.protobuf.Timestamp updated_at = 5;
+}
+
+message ListProfilesResponse {
+  repeated ProfileInfo profiles = 1;
+}
+
+message ProfileIdRequest {
+  string profile_id = 1;
+}
+
+message SessionEvent {
+  uint64 seq = 1;
+  string session_id = 2;
+  google.protobuf.Timestamp timestamp = 3;
+  string kind = 4;
+  string summary = 5;
+  string screenshot_path = 6;
+  string metadata_json = 7;
+}
+
+message SessionArtifacts {
+  string session_dir = 1;
+  string events_jsonl_path = 2;
+  string video_mp4_path = 3;
+  repeated string screenshot_paths = 4;
+}
+
+message WarmPoolTarget {
+  string image = 1;
+  uint32 min_size = 2;
+  uint32 max_size = 3;
+  uint32 vcpus = 4;
+  uint32 memory_mib = 5;
+  Resolution resolution = 6;
+}
+
+message WarmPoolConfigRequest {
+  repeated WarmPoolTarget targets = 1;
+}
+
+message WarmPoolImageStatus {
+  string image = 1;
+  uint32 ready = 2;
+  uint32 warming = 3;
+  uint32 min_size = 4;
+  uint32 max_size = 5;
+}
+
+message WarmPoolStatus {
+  repeated WarmPoolImageStatus images = 1;
+}

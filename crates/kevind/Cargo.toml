@@ -1,0 +1,57 @@
+[package]
+name = "kevind"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Host daemon owning Kevin Firecracker microVMs, pools, profiles, proxy, and observability"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kevind"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+kevin-image.workspace = true
+kevin-proto.workspace = true
+kevin-vmm.workspace = true
+libc.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+rusqlite.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+getrandom.workspace = true
+kevin = { path = "../kevin", features = ["test-util"] }
+kevin-image.workspace = true
+kevin-proto.workspace = true
+tempfile.workspace = true

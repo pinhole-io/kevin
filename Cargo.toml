@@ -1,0 +1,65 @@
+[workspace]
+members = [
+    "crates/kevin-proto",
+    "crates/kevin",
+    "crates/kevin-vmm",
+    "crates/kevin-agent",
+    "crates/kevind",
+    "crates/kevin-image",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.94"
+publish = false
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+chacha20poly1305 = "0.10"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink", "async-await-macro"] }
+getrandom = "0.3"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+kevin = { path = "crates/kevin" }
+kevin-agent = { path = "crates/kevin-agent" }
+kevin-image = { path = "crates/kevin-image" }
+kevin-proto = { path = "crates/kevin-proto" }
+kevin-vmm = { path = "crates/kevin-vmm" }
+kevind = { path = "crates/kevind" }
+libc = "0.2"
+prost = "0.14"
+prost-types = "0.14"
+rusqlite = { version = "0.40", features = ["bundled"] }
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "io-util", "net", "process", "signal", "fs"] }
+tokio-stream = { version = "0.1", features = ["net", "sync"] }
+tokio-tungstenite = "0.30"
+tokio-util = { version = "0.7", default-features = false, features = ["rt", "codec"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen", "channel", "server"] }
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "ansi"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+x11rb = { version = "0.13", default-features = false, features = ["shm", "xtest"] }
+
+[workspace.lints.clippy]
+expect_used = "warn"
+unwrap_used = "warn"

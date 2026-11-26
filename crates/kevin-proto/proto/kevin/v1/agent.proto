@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package kevin.v1;
+
+import "kevin/v1/daemon.proto";
+
+// Length-prefixed Protobuf envelope exchanged between kevind and kevin-agent over vsock port 5000.
+message AgentRequest {
+  uint64 request_id = 1;
+  oneof payload {
+    PingRequest ping = 2;
+    ScreenshotRequest screenshot = 3;
+    ActRequest act = 4;
+    WaitForSettleRequest wait_for_settle = 5;
+    WaitForWindowTitleRequest wait_for_window_title = 6;
+    Empty read_clipboard = 7;
+    WriteClipboardRequest write_clipboard = 8;
+    ExecRequest exec = 9;
+    ReadFileRequest read_file = 10;
+    WriteFileRequest write_file = 11;
+    ListDirRequest list_dir = 12;
+    DeleteFileRequest delete_file = 13;
+    RestartBrowserRequest restart_browser = 14;
+    ReseedAndSyncRequest reseed_and_sync = 15;
+  }
+}
+
+message AgentResponse {
+  uint64 request_id = 1;
+  string error = 2;
+  oneof payload {
+    PongResponse pong = 3;
+    ScreenshotResponse screenshot = 4;
+    ActResponse act = 5;
+    WaitResponse wait = 6;
+    ClipboardData clipboard = 7;
+    ExecResponse exec = 8;
+    FileBytesResponse file_bytes = 9;
+    ListDirResponse list_dir = 10;
+    Empty ok = 11;
+  }
+}
+
+message PingRequest {}
+
+message PongResponse {
+  string agent_version = 1;
+  uint64 uptime_ms = 2;
+  bool browser_ready = 3;
+}
+
+message ReseedAndSyncRequest {
+  bytes entropy = 1;
+  int64 unix_time_nanos = 2;
+  string timezone = 3;
+  string locale = 4;
+  bool mount_profile = 5;
+}

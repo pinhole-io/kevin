@@ -1,0 +1,566 @@
+//! Production Firecracker VMM backend launched through `jailer`.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::json;
+use tokio::process::Command;
+use tokio::time::sleep;
+
+use crate::Vmm;
+use crate::api::FirecrackerApiClient;
+use crate::error::VmmError;
+use crate::jailer::{
+    ChrootLayout, JailerConfig, build_jailer_args, reflink_copy, stage_readonly_file,
+};
+use crate::types::{
+    CHROOT_KERNEL_NAME, CHROOT_OVERLAY_NAME, CHROOT_PROFILE_NAME, CHROOT_ROOTFS_NAME,
+    CHROOT_VSOCK_NAME, RestoreSpec, SnapshotFiles, SnapshotType, UNIFORM_TAP_NAME, VmHandle,
+    VmSpec, VmState,
+};
+
+const SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Firecracker VMM implementation enforcing `jailer`, chroot, seccomp, cgroup v2, and uniform paths.
+///
+/// Set `bare` for local unprivileged bring-up: runs `firecracker` directly without `jailer`.
+/// Production hosts must keep `bare = false`.
+#[derive(Debug, Clone)]
+pub struct FirecrackerVmm {
+    config: JailerConfig,
+    bare: bool,
+}
+
+impl FirecrackerVmm {
+    /// Creates a new Firecracker VMM driver with the provided [`JailerConfig`].
+    #[must_use]
+    pub fn new(config: JailerConfig) -> Self {
+        Self {
+            config,
+            bare: false,
+        }
+    }
+
+    /// Runs `firecracker` without `jailer` (local unprivileged bring-up only).
+    #[must_use]
+    pub fn bare(config: JailerConfig) -> Self {
+        Self { config, bare: true }
+    }
+
+    /// Returns whether this driver skips `jailer`.
+    #[must_use]
+    pub fn is_bare(&self) -> bool {
+        self.bare
+    }
+
+    /// Checks whether `/dev/kvm`, `firecracker`, and (unless bare) `jailer` are present.
+    pub fn check_host_prerequisites(&self) -> Result<(), VmmError> {
+        if !Path::new("/dev/kvm").exists() {
+            return Err(VmmError::Unavailable(
+                "/dev/kvm is not available on this host".to_owned(),
+            ));
+        }
+        if !self.config.firecracker_bin.is_file() {
+            return Err(VmmError::Unavailable(format!(
+                "firecracker binary not found at {}",
+                self.config.firecracker_bin.display()
+            )));
+        }
+        if !self.bare && !self.config.jailer_bin.is_file() {
+            return Err(VmmError::Unavailable(format!(
+                "jailer binary not found at {}",
+                self.config.jailer_bin.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn host_path(&self, layout: &ChrootLayout, name: &str) -> String {
+        if self.bare {
+            layout.root_dir.join(name).display().to_string()
+        } else {
+            format!("/{name}")
+        }
+    }
+
+    fn vsock_host_path(&self, layout: &ChrootLayout) -> String {
+        if self.bare {
+            layout.vsock_socket.display().to_string()
+        } else {
+            format!("/{CHROOT_VSOCK_NAME}")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_vmm(
+        &self,
+        vm_id: &kevin_proto::VmId,
+        uid: u32,
+        gid: u32,
+        vcpus: u32,
+        memory_mib: u32,
+        netns_path: Option<&Path>,
+        layout: &ChrootLayout,
+    ) -> Result<u32, VmmError> {
+        if self.bare {
+            return self.spawn_bare_vmm(layout).await;
+        }
+        self.spawn_jailed_vmm(vm_id, uid, gid, vcpus, memory_mib, netns_path, layout)
+            .await
+    }
+
+    async fn spawn_bare_vmm(&self, layout: &ChrootLayout) -> Result<u32, VmmError> {
+        if let Some(parent) = layout.api_socket.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|err| VmmError::io(parent, err))?;
+        }
+        if layout.api_socket.exists() {
+            let _ = tokio::fs::remove_file(&layout.api_socket).await;
+        }
+        if layout.vsock_socket.exists() {
+            let _ = tokio::fs::remove_file(&layout.vsock_socket).await;
+        }
+        let sock_display = layout.api_socket.display().to_string();
+        if sock_display.len() >= 100 {
+            return Err(VmmError::Process(format!(
+                "firecracker API socket path too long ({}\n{} chars; Unix limit is ~108)",
+                sock_display,
+                sock_display.len()
+            )));
+        }
+        let child = Command::new(&self.config.firecracker_bin)
+            .arg("--api-sock")
+            .arg(&layout.api_socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false)
+            .spawn()
+            .map_err(|err| VmmError::io(&self.config.firecracker_bin, err))?;
+        let pid = child.id().ok_or_else(|| {
+            VmmError::Process("firecracker spawn returned no pid".to_owned())
+        })?;
+        // Reap in the background; capture stderr if Firecracker exits before the API is up.
+        let (early_tx, mut early_rx) = tokio::sync::oneshot::channel::<String>();
+        tokio::spawn(async move {
+            match child.wait_with_output().await {
+                Ok(output) if !output.status.success() || !output.stderr.is_empty() => {
+                    let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let _ = early_tx.send(format!(
+                        "firecracker exited with {}: {detail}",
+                        output.status
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let _ = early_tx.send(format!("firecracker wait failed: {err}"));
+                }
+            }
+        });
+
+        let api = FirecrackerApiClient::new(&layout.api_socket);
+        tokio::select! {
+            msg = &mut early_rx => {
+                return Err(VmmError::Process(msg.unwrap_or_else(|_| {
+                    "firecracker exited before API socket was ready".to_owned()
+                })));
+            }
+            ready = api.wait_ready(SOCKET_WAIT_TIMEOUT) => {
+                ready?;
+            }
+        }
+        Ok(pid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_jailed_vmm(
+        &self,
+        vm_id: &kevin_proto::VmId,
+        uid: u32,
+        gid: u32,
+        vcpus: u32,
+        memory_mib: u32,
+        netns_path: Option<&Path>,
+        layout: &ChrootLayout,
+    ) -> Result<u32, VmmError> {
+        let args = build_jailer_args(&self.config, vm_id, uid, gid, vcpus, memory_mib, netns_path);
+        let output = Command::new(&self.config.jailer_bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|err| VmmError::io(&self.config.jailer_bin, err))?;
+
+        if !output.status.success() {
+            return Err(VmmError::Process(format!(
+                "jailer exited with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        let api = FirecrackerApiClient::new(&layout.api_socket);
+        api.wait_ready(SOCKET_WAIT_TIMEOUT).await?;
+
+        let pid_path = layout.root_dir.join(format!(
+            "{}.pid",
+            self.config
+                .firecracker_bin
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("firecracker")
+        ));
+        let pid = read_pid_file(&pid_path).await?;
+        Ok(pid)
+    }
+}
+
+#[async_trait]
+impl Vmm for FirecrackerVmm {
+    async fn boot(&self, spec: &VmSpec) -> Result<VmHandle, VmmError> {
+        self.check_host_prerequisites()?;
+        let layout = {
+            let layout = ChrootLayout::for_vm(&self.config, &spec.vm_id);
+            if self.bare {
+                layout.with_short_host_sockets(&spec.vm_id)
+            } else {
+                layout
+            }
+        };
+        layout.ensure_dirs().await?;
+
+        stage_readonly_file(&spec.kernel_path, &layout.kernel_path).await?;
+        stage_readonly_file(&spec.rootfs_path, &layout.rootfs_path).await?;
+        reflink_copy(&spec.overlay_template_path, &layout.overlay_path).await?;
+        reflink_copy(&spec.profile_image_path, &layout.profile_path).await?;
+
+        let pid = self
+            .spawn_vmm(
+                &spec.vm_id,
+                spec.jailer_uid,
+                spec.jailer_gid,
+                spec.vcpus,
+                spec.memory_mib,
+                spec.netns_path.as_deref(),
+                &layout,
+            )
+            .await?;
+
+        let api = FirecrackerApiClient::new(&layout.api_socket);
+        let boot_args = format!(
+            "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/sbin/kevin-init KEVIN_WIDTH={} KEVIN_HEIGHT={}",
+            spec.resolution.width, spec.resolution.height
+        );
+
+        api.put_json(
+            "/boot-source",
+            &json!({
+                "kernel_image_path": self.host_path(&layout, CHROOT_KERNEL_NAME),
+                "boot_args": boot_args,
+            }),
+        )
+        .await?;
+
+        api.put_json(
+            "/drives/rootfs",
+            &json!({
+                "drive_id": "rootfs",
+                "path_on_host": self.host_path(&layout, CHROOT_ROOTFS_NAME),
+                "is_root_device": true,
+                "is_read_only": true,
+            }),
+        )
+        .await?;
+
+        api.put_json(
+            "/drives/overlay",
+            &json!({
+                "drive_id": "overlay",
+                "path_on_host": self.host_path(&layout, CHROOT_OVERLAY_NAME),
+                "is_root_device": false,
+                "is_read_only": false,
+            }),
+        )
+        .await?;
+
+        api.put_json(
+            "/drives/profile",
+            &json!({
+                "drive_id": "profile",
+                "path_on_host": self.host_path(&layout, CHROOT_PROFILE_NAME),
+                "is_root_device": false,
+                "is_read_only": false,
+            }),
+        )
+        .await?;
+
+        api.put_json(
+            "/machine-config",
+            &json!({
+                "vcpu_count": spec.vcpus,
+                "mem_size_mib": spec.memory_mib,
+                "smt": false,
+                "track_dirty_pages": true,
+            }),
+        )
+        .await?;
+
+        api.put_json(
+            "/vsock",
+            &json!({
+                "guest_cid": spec.guest_cid,
+                "uds_path": self.vsock_host_path(&layout),
+            }),
+        )
+        .await?;
+
+        // Bare / unprivileged hosts often lack a pre-created TAP; skip rather than fail boot.
+        let tap_path = Path::new("/sys/class/net").join(UNIFORM_TAP_NAME);
+        if tap_path.exists() {
+            api.put_json(
+                "/network-interfaces/eth0",
+                &json!({
+                    "iface_id": "eth0",
+                    "guest_mac": spec.guest_mac,
+                    "host_dev_name": UNIFORM_TAP_NAME,
+                }),
+            )
+            .await?;
+        }
+
+        // Attach virtio-rng so guests and forks always have hardware-backed entropy.
+        api.put_json("/entropy", &json!({})).await?;
+
+        if let Some(balloon_mib) = spec.balloon_mib {
+            api.put_json(
+                "/balloon",
+                &json!({
+                    "amount_mib": balloon_mib,
+                    "deflate_on_oom": true,
+                    "stats_polling_interval_s": 5,
+                }),
+            )
+            .await?;
+        }
+
+        api.put_json("/actions", &json!({ "action_type": "InstanceStart" }))
+            .await?;
+
+        Ok(VmHandle {
+            vm_id: spec.vm_id.clone(),
+            pid,
+            chroot_root: layout.root_dir,
+            api_socket: layout.api_socket,
+            vsock_socket: layout.vsock_socket,
+            state: VmState::Running,
+        })
+    }
+
+    async fn restore(&self, spec: &RestoreSpec) -> Result<VmHandle, VmmError> {
+        self.check_host_prerequisites()?;
+        let layout = {
+            let layout = ChrootLayout::for_vm(&self.config, &spec.vm_id);
+            if self.bare {
+                layout.with_short_host_sockets(&spec.vm_id)
+            } else {
+                layout
+            }
+        };
+        layout.ensure_dirs().await?;
+
+        stage_readonly_file(&spec.rootfs_path, &layout.rootfs_path).await?;
+        reflink_copy(&spec.snapshot.overlay_path, &layout.overlay_path).await?;
+        reflink_copy(&spec.profile_image_path, &layout.profile_path).await?;
+
+        let snap_state_dst = layout.root_dir.join("vmstate.snap");
+        let snap_mem_dst = layout.root_dir.join("mem.snap");
+        stage_readonly_file(&spec.snapshot.vmstate_path, &snap_state_dst).await?;
+        stage_readonly_file(&spec.snapshot.mem_path, &snap_mem_dst).await?;
+
+        let pid = self
+            .spawn_vmm(
+                &spec.vm_id,
+                spec.jailer_uid,
+                spec.jailer_gid,
+                spec.vcpus,
+                spec.memory_mib,
+                spec.netns_path.as_deref(),
+                &layout,
+            )
+            .await?;
+
+        let api = FirecrackerApiClient::new(&layout.api_socket);
+        let mem_backend = match &spec.uffd_socket_path {
+            Some(uffd_path) => json!({
+                "backend_type": "Uffd",
+                "backend_path": uffd_path.display().to_string(),
+            }),
+            None => json!({
+                "backend_type": "File",
+                "backend_path": self.host_path(&layout, "mem.snap"),
+            }),
+        };
+
+        api.put_json(
+            "/snapshot/load",
+            &json!({
+                "snapshot_path": self.host_path(&layout, "vmstate.snap"),
+                "mem_backend": mem_backend,
+                "enable_diff_snapshots": true,
+                "resume_vm": true,
+            }),
+        )
+        .await?;
+
+        Ok(VmHandle {
+            vm_id: spec.vm_id.clone(),
+            pid,
+            chroot_root: layout.root_dir,
+            api_socket: layout.api_socket,
+            vsock_socket: layout.vsock_socket,
+            state: VmState::Running,
+        })
+    }
+
+    async fn snapshot(
+        &self,
+        handle: &VmHandle,
+        target_dir: &Path,
+        kind: SnapshotType,
+    ) -> Result<SnapshotFiles, VmmError> {
+        tokio::fs::create_dir_all(target_dir)
+            .await
+            .map_err(|err| VmmError::io(target_dir, err))?;
+
+        let api = FirecrackerApiClient::new(&handle.api_socket);
+        api.patch_json("/vm", &json!({ "state": "Paused" })).await?;
+
+        let snap_res = api
+            .put_json(
+                "/snapshot/create",
+                &json!({
+                    "snapshot_type": kind.as_firecracker_str(),
+                    "snapshot_path": if self.bare {
+                        handle.chroot_root.join("vmstate.snap").display().to_string()
+                    } else {
+                        "/vmstate.snap".to_owned()
+                    },
+                    "mem_file_path": if self.bare {
+                        handle.chroot_root.join("mem.snap").display().to_string()
+                    } else {
+                        "/mem.snap".to_owned()
+                    },
+                }),
+            )
+            .await;
+
+        let overlay_src = handle.chroot_root.join(CHROOT_OVERLAY_NAME);
+        let overlay_dst = target_dir.join("overlay.ext4");
+        let copy_res = if snap_res.is_ok() {
+            reflink_copy(&overlay_src, &overlay_dst).await
+        } else {
+            Ok(())
+        };
+
+        // Always attempt to resume the source VM even if snapshot creation failed.
+        let resume_res = api.patch_json("/vm", &json!({ "state": "Resumed" })).await;
+        snap_res?;
+        copy_res?;
+        resume_res?;
+
+        let vmstate_dst = target_dir.join("vmstate.snap");
+        let mem_dst = target_dir.join("mem.snap");
+        reflink_copy(&handle.chroot_root.join("vmstate.snap"), &vmstate_dst).await?;
+        reflink_copy(&handle.chroot_root.join("mem.snap"), &mem_dst).await?;
+        let _ = tokio::fs::remove_file(handle.chroot_root.join("vmstate.snap")).await;
+        let _ = tokio::fs::remove_file(handle.chroot_root.join("mem.snap")).await;
+
+        Ok(SnapshotFiles {
+            vmstate_path: vmstate_dst,
+            mem_path: mem_dst,
+            overlay_path: overlay_dst,
+            snapshot_type: kind,
+        })
+    }
+
+    async fn pause(&self, handle: &VmHandle) -> Result<(), VmmError> {
+        let api = FirecrackerApiClient::new(&handle.api_socket);
+        api.patch_json("/vm", &json!({ "state": "Paused" })).await
+    }
+
+    async fn resume(&self, handle: &VmHandle) -> Result<(), VmmError> {
+        let api = FirecrackerApiClient::new(&handle.api_socket);
+        api.patch_json("/vm", &json!({ "state": "Resumed" })).await
+    }
+
+    async fn reattach(&self, handle: &VmHandle) -> Result<VmState, VmmError> {
+        if !process_alive(handle.pid) {
+            return Ok(VmState::Stopped);
+        }
+        let api = FirecrackerApiClient::new(&handle.api_socket);
+        let info = api.get("/").await?;
+        let parsed: serde_json::Value = serde_json::from_slice(&info).unwrap_or_default();
+        let state = match parsed.get("state").and_then(serde_json::Value::as_str) {
+            Some("Paused") => VmState::Paused,
+            Some("Running") => VmState::Running,
+            _ => VmState::Running,
+        };
+        Ok(state)
+    }
+
+    async fn destroy(&self, handle: &VmHandle) -> Result<(), VmmError> {
+        if process_alive(handle.pid) {
+            signal_process(handle.pid, libc::SIGTERM);
+            for _ in 0..20 {
+                if !process_alive(handle.pid) {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            if process_alive(handle.pid) {
+                signal_process(handle.pid, libc::SIGKILL);
+            }
+        }
+        let layout = ChrootLayout {
+            root_dir: handle.chroot_root.clone(),
+            api_socket: handle.api_socket.clone(),
+            vsock_socket: handle.vsock_socket.clone(),
+            rootfs_path: handle.chroot_root.join(CHROOT_ROOTFS_NAME),
+            overlay_path: handle.chroot_root.join(CHROOT_OVERLAY_NAME),
+            profile_path: handle.chroot_root.join(CHROOT_PROFILE_NAME),
+            kernel_path: handle.chroot_root.join(CHROOT_KERNEL_NAME),
+        };
+        layout.cleanup().await
+    }
+}
+
+async fn read_pid_file(path: &PathBuf) -> Result<u32, VmmError> {
+    let raw = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|err| VmmError::io(path, err))?;
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|err| VmmError::Process(format!("invalid pid file {}: {err}", path.display())))
+}
+
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` performs an existence/permission probe without sending a signal.
+    let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    res == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn signal_process(pid: u32, signal: libc::c_int) {
+    if pid == 0 {
+        return;
+    }
+    // SAFETY: Sending SIGTERM/SIGKILL to a known jailed Firecracker child PID.
+    let _ = unsafe { libc::kill(pid as libc::pid_t, signal) };
+}

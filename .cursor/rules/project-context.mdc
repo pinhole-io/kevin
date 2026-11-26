@@ -1,0 +1,36 @@
+---
+description: Kevin — Rust Computer-Use VM SDK and Firecracker host daemon
+alwaysApply: true
+---
+
+# Kevin
+
+Computer-use Firecracker microVM SDK and host daemon at `projects/kevin/`.
+
+## Crate boundary
+
+- `kevin` is the thin public async SDK. It speaks gRPC over a local Unix socket to `kevind` and never embeds Firecracker directly.
+- `kevin-proto` owns the `kevin.v1` Protobuf contracts and validated resource identifiers (`SessionId`, `SnapshotId`, `ProfileId`, `ImageTag`).
+- `kevin-vmm` owns the `Vmm` trait, Firecracker HTTP-over-UDS client, `jailer` chroot/cgroup builder, snapshot/restore operations, and `FakeVmm` for unit tests.
+- `kevin-agent` is a static `musl` binary that runs inside the guest VM and owns `AF_VSOCK` RPC, XShm screenshots, XTest input, command exec, file streaming, and loopback CDP/RFB bridges.
+- `kevind` is the host daemon owning session lifecycle, SQLite state and crash reattach, warm pool, profile leases and encryption, per-VM netns and `nftables`, host transparent proxy forwarder, CDP/noVNC gateways, host H.264 recorder, and Prometheus `/metrics`.
+- `kevin-image` builds pinned Debian + Xvnc + Xfce + Chromium ext4 images, fetches pinned kernels, and produces golden snapshots.
+
+## Scope boundary
+
+- Kevin is the environment layer only. Do not add LLM clients, planners, prompt routing, or agent loops here.
+
+## Security (do not weaken)
+
+- Every Firecracker VM runs under `jailer` with chroot, dedicated UID/GID, seccomp, cgroup v2 limits, and its own network namespace.
+- Guest processes hold zero host secrets or proxy credentials.
+- Every VM netns uses fail-closed `nftables` blocking RFC 1918, `169.254.0.0/16`, loopback, IPv6, and raw UDP; TCP and DNS leave only through `kevind`'s host-side proxy forwarder.
+- Wrap proxy credentials, encryption keys, and live-view tokens in `secrecy` types and redact them in `Debug`, `Display`, logs, and `events.jsonl`.
+- Enforce view-only RFB filtering server-side when a live-view token is not interactive.
+- Never weaken `jailer`, `nftables`, SSRF checks, or path bounds to pass a test. Use `FakeVmm` when `/dev/kvm` is absent.
+
+## Testing
+
+- Fast local tests (`cargo test --workspace`) run without `/dev/kvm` or root using `FakeVmm` and `kevin::testing::MockServer` (temporary Unix socket).
+- Real KVM hardware tests are marked `#[ignore]` and run via `just test-kvm`.
+- Gate 0 rendering spike: `just spike`. 50-session soak: `just soak`.

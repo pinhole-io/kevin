@@ -1,0 +1,13 @@
+/target/
+/.kevin-work/
+.env
+*.ext4
+*.snap
+*.mem
+*.db
+*.db-shm
+*.db-wal
+*.mp4
+*.log
+.core
+core
