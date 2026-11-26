@@ -358,6 +358,7 @@ pub async fn capture_golden_snapshot(
     memory_mib: u32,
     resolution: Resolution,
     settle_wait: Duration,
+    wait_for_cdp: bool,
 ) -> Result<SnapshotFiles, ImageError> {
     let vm_id = VmId::generate();
     let spec = VmSpec {
@@ -365,7 +366,7 @@ pub async fn capture_golden_snapshot(
         kernel_path: manifest.kernel_path.clone(),
         rootfs_path: manifest.rootfs_path.clone(),
         overlay_template_path: manifest.overlay_template_path.clone(),
-        profile_image_path: manifest.blank_profile_path.clone(),
+        profile_image_path: None,
         vcpus,
         memory_mib,
         resolution,
@@ -375,10 +376,21 @@ pub async fn capture_golden_snapshot(
         jailer_uid: 10_000,
         jailer_gid: 10_000,
         balloon_mib: None,
+        for_golden_snapshot: true,
     };
 
     let handle = vmm.boot(&spec).await?;
-    tokio::time::sleep(settle_wait).await;
+    if wait_for_cdp {
+        if let Err(err) = kevin_vmm::VsockRpcClient::new(&handle.vsock_socket)
+            .wait_until_browser_ready(settle_wait)
+            .await
+        {
+            let _ = vmm.destroy(&handle).await;
+            return Err(ImageError::InvalidConfig(format!(
+                "Chromium CDP was not ready before snapshot: {err}"
+            )));
+        }
+    }
 
     let snap_dir = manifest_path
         .parent()
@@ -490,6 +502,7 @@ mod tests {
             2048,
             Resolution::WXGA,
             Duration::from_millis(1),
+            false,
         )
         .await
         .expect("capture golden");

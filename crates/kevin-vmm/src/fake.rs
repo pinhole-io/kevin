@@ -56,6 +56,9 @@ impl Vmm for FakeVmm {
             pid,
             api_socket: chroot_root.join("firecracker.socket"),
             vsock_socket: chroot_root.join("vsock.sock"),
+            snapshotted_vsock_path: spec
+                .for_golden_snapshot
+                .then(|| chroot_root.join("vsock.sock")),
             chroot_root,
             state: VmState::Running,
         };
@@ -83,6 +86,7 @@ impl Vmm for FakeVmm {
             pid,
             api_socket: chroot_root.join("firecracker.socket"),
             vsock_socket: chroot_root.join("vsock.sock"),
+            snapshotted_vsock_path: spec.snapshot.vsock_uds_path.clone(),
             chroot_root,
             state: VmState::Running,
         };
@@ -126,6 +130,7 @@ impl Vmm for FakeVmm {
             mem_path,
             overlay_path,
             snapshot_type: kind,
+            vsock_uds_path: handle.snapshotted_vsock_path.clone(),
         })
     }
 
@@ -181,7 +186,7 @@ mod tests {
             kernel_path: tmp.path().join("vmlinux"),
             rootfs_path: tmp.path().join("rootfs.ext4"),
             overlay_template_path: tmp.path().join("overlay.ext4"),
-            profile_image_path: tmp.path().join("profile.ext4"),
+            profile_image_path: Some(tmp.path().join("profile.ext4")),
             vcpus: 2,
             memory_mib: 2048,
             resolution: Resolution::WXGA,
@@ -191,6 +196,7 @@ mod tests {
             jailer_uid: 10_000,
             jailer_gid: 10_000,
             balloon_mib: None,
+            for_golden_snapshot: false,
         };
         let handle = vmm.boot(&spec).await.expect("boot");
         assert_eq!(vmm.live_count().await, 1);

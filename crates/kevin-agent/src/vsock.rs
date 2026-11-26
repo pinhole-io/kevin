@@ -4,11 +4,12 @@ use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kevin_proto::frame::{decode_frame_len, decode_payload, encode_frame};
 use kevin_proto::v1::{
-    AgentRequest, AgentResponse, ClipboardData, Empty, PongResponse, agent_request, agent_response,
+    AgentRequest, AgentResponse, ClipboardData, Empty, PongResponse, WaitResponse, agent_request,
+    agent_response,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
@@ -51,11 +52,29 @@ pub async fn handle_agent_request(
     let request_id = req.request_id;
     let result: Result<agent_response::Payload, String> = match req.payload {
         Some(agent_request::Payload::Ping(_)) => {
-            let browser_ready = TcpStream::connect(cdp_addr).await.is_ok();
+            let browser_ready = cdp_accepting(cdp_addr).await;
             Ok(agent_response::Payload::Pong(PongResponse {
                 agent_version: env!("CARGO_PKG_VERSION").to_owned(),
                 uptime_ms: started_at.elapsed().as_millis() as u64,
                 browser_ready,
+            }))
+        }
+        Some(agent_request::Payload::WaitForBrowserReady(w)) => {
+            let timeout_ms = w.timeout_ms.clamp(50, 300_000);
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(timeout_ms);
+            let mut matched = false;
+            while Instant::now() < deadline {
+                if cdp_accepting(cdp_addr).await {
+                    matched = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(agent_response::Payload::Wait(WaitResponse {
+                matched,
+                window_title: String::new(),
+                elapsed_ms: start.elapsed().as_millis() as u64,
             }))
         }
         Some(agent_request::Payload::Screenshot(s)) => {
@@ -251,6 +270,10 @@ pub async fn run_vsock_agent(
 
     let _ = tokio::try_join!(rpc_task, cdp_task, vnc_task);
     Ok(())
+}
+
+async fn cdp_accepting(cdp_addr: &str) -> bool {
+    TcpStream::connect(cdp_addr).await.is_ok()
 }
 
 fn spawn_accept_loop<F>(listener_fd: OwnedFd, on_stream: F) -> tokio::task::JoinHandle<()>

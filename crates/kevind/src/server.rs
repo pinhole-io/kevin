@@ -10,12 +10,12 @@ use kevin_proto::v1::{
     CreateSessionRequest, DeleteFileRequest, Empty, ExecRequest, ExecResponse, ExecStreamInput,
     ExecStreamOutput, FileBytesResponse, FileChunk, ForkSnapshotRequest, ListDirRequest,
     ListDirResponse, ListProfilesRequest, ListProfilesResponse, ListSessionsRequest,
-    ListSessionsResponse, LiveViewInfo, OperationProgress, ProfileIdRequest, ProfileInfo,
-    ReadFileRequest, RestartBrowserRequest, RestoreSessionRequest, RevokeLiveViewRequest,
-    ScreenshotRequest, ScreenshotResponse, SessionArtifacts, SessionEvent, SessionIdRequest,
-    SessionInfo, SnapshotSessionRequest, TerminateSessionResponse, UploadFileChunk,
-    WaitForSettleRequest, WaitForWindowTitleRequest, WaitResponse, WarmPoolConfigRequest,
-    WarmPoolStatus, WriteClipboardRequest, WriteFileRequest,
+    ListSessionsResponse, LiveViewInfo, OperationProgress, PongResponse, ProfileIdRequest,
+    ProfileInfo, ReadFileRequest, RestartBrowserRequest, RestoreSessionRequest,
+    RevokeLiveViewRequest, ScreenshotRequest, ScreenshotResponse, SessionArtifacts, SessionEvent,
+    SessionIdRequest, SessionInfo, SnapshotSessionRequest, TerminateSessionResponse,
+    UploadFileChunk, WaitForBrowserReadyRequest, WaitForSettleRequest, WaitForWindowTitleRequest,
+    WaitResponse, WarmPoolConfigRequest, WarmPoolStatus, WriteClipboardRequest, WriteFileRequest,
 };
 use kevin_proto::{ProfileId, SessionId};
 use tokio::sync::mpsc;
@@ -293,6 +293,30 @@ impl KevinDaemon for DaemonService {
         let resp = self
             .manager
             .wait_for_window_title(request.into_inner())
+            .await
+            .map_err(map_err)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn ping_session(
+        &self,
+        request: Request<SessionIdRequest>,
+    ) -> Result<Response<PongResponse>, Status> {
+        let pong = self
+            .manager
+            .ping_session(&request.into_inner().session_id)
+            .await
+            .map_err(map_err)?;
+        Ok(Response::new(pong))
+    }
+
+    async fn wait_for_browser_ready(
+        &self,
+        request: Request<WaitForBrowserReadyRequest>,
+    ) -> Result<Response<WaitResponse>, Status> {
+        let resp = self
+            .manager
+            .wait_for_browser_ready(request.into_inner())
             .await
             .map_err(map_err)?;
         Ok(Response::new(resp))

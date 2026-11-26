@@ -89,5 +89,6 @@ async fn main() -> kevin::Result<()> {
 - `hybrid_cdp` — CDP URL plus pixel fallback
 - `human_takeover` — interactive live-view handoff
 - `branching_fork` — snapshot and N-way fork
+- `boot_timing` — create N sessions concurrently; time until Chromium CDP is ready
 - `rendering_spike` — Gate 0 CPU / screenshot latency spike
 - `soak_harness` — continuous churn soak

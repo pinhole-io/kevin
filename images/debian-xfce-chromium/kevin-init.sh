@@ -26,12 +26,15 @@ if [ -b /dev/vdb ]; then
     fi
 fi
 
-# Mount persistent browser profile drive if /dev/vdc is attached and formatted.
-PROFILE_DIR="/home/agent/.config/chromium"
+# Chromium must have a writable user-data directory.
+# /home/agent is on the read-only rootfs. Use the profile disk when it is
+# attached. Otherwise use tmpfs at /run/profile.
+PROFILE_DIR="/run/profile"
+mkdir -p "${PROFILE_DIR}"
+chown 1000:1000 "${PROFILE_DIR}"
 if [ -b /dev/vdc ]; then
-    if mount /dev/vdc /run/profile 2>/dev/null; then
-        chown 1000:1000 /run/profile
-        PROFILE_DIR="/run/profile"
+    if mount /dev/vdc "${PROFILE_DIR}" 2>/dev/null; then
+        chown 1000:1000 "${PROFILE_DIR}"
     fi
 fi
 
@@ -66,10 +69,9 @@ while [ ! -S /tmp/.X11-unix/X1 ] && [ "$i" -lt 150 ]; do
     i=$((i + 1))
 done
 
-su -s /bin/sh agent -c "DISPLAY=:1 dbus-launch --exit-with-session startxfce4 >/tmp/kevin-logs/xfce.log 2>&1 &" || true
+# Chromium first. CDP does not need a window manager, and Xfce competes for CPU.
 su -s /bin/sh agent -c "DISPLAY=:1 KEVIN_CHROMIUM_PROFILE=${PROFILE_DIR} KEVIN_WIDTH=${WIDTH} KEVIN_HEIGHT=${HEIGHT} /usr/local/bin/kevin-launch-chromium >/tmp/kevin-logs/chromium.log 2>&1 &" || true
-# Give the desktop a moment to paint before handing control to the agent.
-sleep 1
+su -s /bin/sh agent -c "DISPLAY=:1 dbus-launch --exit-with-session startxfce4 >/tmp/kevin-logs/xfce.log 2>&1 &" || true
 
 exec /usr/local/bin/kevin-agent \
   --display ":1" \

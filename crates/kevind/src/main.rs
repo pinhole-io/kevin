@@ -82,7 +82,8 @@ struct Cli {
     artifact_ttl_secs: u64,
 
     /// Warm pool refill interval in milliseconds.
-    #[arg(long, default_value_t = 2_000)]
+    /// Gap between warm-pool refill attempts. The spawn itself is the limiter.
+    #[arg(long, default_value_t = 200)]
     pool_refill_ms: u64,
 }
 

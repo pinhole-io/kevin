@@ -8,6 +8,7 @@ pub mod fake;
 pub mod firecracker;
 pub mod jailer;
 pub mod types;
+pub mod vsock_client;
 
 use std::path::Path;
 
@@ -21,6 +22,7 @@ pub use types::{
     RestoreSpec, SnapshotFiles, SnapshotType, UNIFORM_TAP_NAME, VmHandle, VmSpec, VmState,
     generate_guest_mac,
 };
+pub use vsock_client::VsockRpcClient;
 
 /// Abstract microVM lifecycle driver.
 ///

@@ -9,10 +9,11 @@ use std::time::Duration;
 use kevin_proto::v1::{
     self, ActRequest, ActResponse, BrowserInfo, ClipboardData, CreateLiveViewRequest,
     CreateSessionRequest, DeleteFileRequest, Empty, ExecRequest, ExecResponse, FileBytesResponse,
-    ListDirRequest, ListDirResponse, LiveViewInfo, ReadFileRequest, RestartBrowserRequest,
-    ScreenshotRequest, ScreenshotResponse, SessionArtifacts, SessionEvent, SessionInfo,
-    SessionState, WaitForSettleRequest, WaitForWindowTitleRequest, WaitResponse,
-    WriteClipboardRequest, WriteFileRequest, act_request, agent_request,
+    ListDirRequest, ListDirResponse, LiveViewInfo, PongResponse, ReadFileRequest,
+    RestartBrowserRequest, ScreenshotRequest, ScreenshotResponse, SessionArtifacts, SessionEvent,
+    SessionInfo, SessionState, WaitForBrowserReadyRequest, WaitForSettleRequest,
+    WaitForWindowTitleRequest, WaitResponse, WriteClipboardRequest, WriteFileRequest, act_request,
+    agent_request,
 };
 use kevin_proto::{ImageTag, ProfileId, Resolution, SessionId, SnapshotId, VmId};
 use kevin_vmm::{
@@ -164,7 +165,13 @@ impl SessionManager {
         let leases = store.list_profile_leases()?;
         profiles.restore_leases(leases).await;
 
-        let pool = WarmPool::new(Arc::clone(&vmm), real_netns);
+        let pool = WarmPool::new(
+            Arc::clone(&vmm),
+            real_netns,
+            jailer_uid,
+            jailer_gid,
+            Arc::new(crate::pool::VsockReadyCheck),
+        );
         let mgr = Arc::new(Self {
             vmm,
             store,
@@ -373,9 +380,9 @@ impl SessionManager {
                 .acquire_lease(pid, &session_id, Some(&paths.blank_profile_path))
                 .await?;
             self.store.set_profile_lease(pid, &session_id)?;
-            staged
+            Some(staged)
         } else {
-            paths.blank_profile_path.clone()
+            None
         };
 
         let mut from_warm_pool = false;
@@ -410,9 +417,11 @@ impl SessionManager {
         let rpc = VsockRpcClient::new(handle.vsock_socket.clone());
         rpc.wait_until_ready(Duration::from_secs(60))
             .await
-            .map_err(|err| SessionError::Vmm(kevin_vmm::VmmError::Process(format!(
-                "guest agent not ready: {err}"
-            ))))?;
+            .map_err(|err| {
+                SessionError::Vmm(kevin_vmm::VmmError::Process(format!(
+                    "guest agent not ready: {err}"
+                )))
+            })?;
         let _ = rpc
             .reseed_and_sync(
                 proxy.as_ref().and_then(|p| p.timezone.as_deref()),
@@ -550,7 +559,7 @@ impl SessionManager {
         vcpus: u32,
         memory_mib: u32,
         resolution: Resolution,
-        profile_image_path: PathBuf,
+        profile_image_path: Option<PathBuf>,
     ) -> Result<(VmHandle, VmNetns), SessionError> {
         let vm_id = VmId::generate();
         let netns = if self.real_netns {
@@ -562,13 +571,20 @@ impl SessionManager {
         let mut mac_seed = [0_u8; 4];
         let _ = getrandom::fill(&mut mac_seed);
 
-        let boot_res = if let Some(golden) = &paths.golden_snapshot {
+        // A profile disk changes the drive set. The golden snapshot has no
+        // `/dev/vdc`, so only a session without a profile can restore it.
+        let golden = if profile_image_path.is_none() {
+            paths.golden_snapshot.clone()
+        } else {
+            None
+        };
+        let boot_res = if let Some(golden) = golden {
             self.vmm
                 .restore(&RestoreSpec {
                     vm_id: vm_id.clone(),
-                    snapshot: golden.clone(),
+                    snapshot: golden,
                     rootfs_path: paths.rootfs_path.clone(),
-                    profile_image_path,
+                    profile_image_path: None,
                     netns_path: netns.real.then(|| netns.path.clone()),
                     jailer_uid: self.jailer_uid,
                     jailer_gid: self.jailer_gid,
@@ -594,6 +610,7 @@ impl SessionManager {
                     jailer_uid: self.jailer_uid,
                     jailer_gid: self.jailer_gid,
                     balloon_mib: None,
+                    for_golden_snapshot: false,
                 })
                 .await
         };
@@ -834,9 +851,11 @@ impl SessionManager {
         &self,
         req: WaitForSettleRequest,
     ) -> Result<WaitResponse, SessionError> {
+        let guest_timeout = Duration::from_millis(req.timeout_ms.clamp(50, 300_000));
         self.forward_wait(
             req.session_id.clone(),
             agent_request::Payload::WaitForSettle(req),
+            guest_timeout,
         )
         .await
     }
@@ -846,23 +865,67 @@ impl SessionManager {
         &self,
         req: WaitForWindowTitleRequest,
     ) -> Result<WaitResponse, SessionError> {
+        let guest_timeout = Duration::from_millis(req.timeout_ms.clamp(50, 300_000));
         self.forward_wait(
             req.session_id.clone(),
             agent_request::Payload::WaitForWindowTitle(req),
+            guest_timeout,
         )
         .await
+    }
+
+    /// Guest agent ping: version, uptime, and whether Chromium CDP is accepting connections.
+    pub async fn ping_session(&self, session_id: &str) -> Result<PongResponse, SessionError> {
+        let live = self.live.lock().await;
+        let session = live
+            .get(session_id)
+            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
+        Ok(session.rpc.ping().await?)
+    }
+
+    /// Blocks until guest Chromium CDP accepts TCP, or until `timeout_ms`.
+    ///
+    /// Implemented as a host-side `Ping` poll so short vsock RPCs stay under the
+    /// default timeout and older guest agents (Ping only) still work.
+    pub async fn wait_for_browser_ready(
+        &self,
+        req: WaitForBrowserReadyRequest,
+    ) -> Result<WaitResponse, SessionError> {
+        let start = std::time::Instant::now();
+        let deadline = start + Duration::from_millis(req.timeout_ms.clamp(50, 300_000));
+        loop {
+            let pong = self.ping_session(&req.session_id).await?;
+            if pong.browser_ready {
+                return Ok(WaitResponse {
+                    matched: true,
+                    window_title: String::new(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(WaitResponse {
+                    matched: false,
+                    window_title: String::new(),
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     async fn forward_wait(
         &self,
         session_id: String,
         payload: agent_request::Payload,
+        guest_timeout: Duration,
     ) -> Result<WaitResponse, SessionError> {
         let live = self.live.lock().await;
         let session = live
             .get(&session_id)
             .ok_or_else(|| SessionError::NotFound(session_id))?;
-        let resp = session.rpc.call(payload).await?;
+        // Host deadline must outlive the guest wait or the vsock RPC aborts early.
+        let host_timeout = guest_timeout + Duration::from_secs(15);
+        let resp = session.rpc.call_with_timeout(payload, host_timeout).await?;
         match resp.payload {
             Some(v1::agent_response::Payload::Wait(w)) => Ok(w),
             _ => Ok(WaitResponse::default()),
@@ -1308,7 +1371,7 @@ impl SessionManager {
                     vm_id: vm_id.clone(),
                     snapshot: files.clone(),
                     rootfs_path: paths.rootfs_path.clone(),
-                    profile_image_path: paths.blank_profile_path.clone(),
+                    profile_image_path: Some(paths.blank_profile_path.clone()),
                     netns_path: netns.real.then(|| netns.path.clone()),
                     jailer_uid: self.jailer_uid,
                     jailer_gid: self.jailer_gid,
@@ -1456,6 +1519,10 @@ impl SessionManager {
         &self,
         targets: Vec<v1::WarmPoolTarget>,
     ) -> Result<v1::WarmPoolStatus, SessionError> {
+        // Pick up a golden snapshot written after this daemon started.
+        if let Err(err) = self.images.reload().await {
+            warn!("image catalog reload before warm pool configure failed: {err}");
+        }
         let mut cfgs = Vec::with_capacity(targets.len());
         for t in targets {
             let image = ImageTag::parse(t.image)

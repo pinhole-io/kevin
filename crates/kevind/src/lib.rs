@@ -22,7 +22,7 @@ pub use gateway::{GatewayState, ViewTokenStore, is_rfb_input_message, start_gate
 pub use images::ImageCatalog;
 pub use network::{UpstreamProxy, VmNetns, is_blocked_destination, render_nftables_ruleset};
 pub use observability::MetricsRegistry;
-pub use pool::{PoolTargetConfig, WarmPool};
+pub use pool::{NoopReadyCheck, PoolReadyCheck, PoolTargetConfig, VsockReadyCheck, WarmPool};
 pub use profiles::ProfileStore;
 pub use server::DaemonService;
 pub use sessions::{SessionError, SessionManager};

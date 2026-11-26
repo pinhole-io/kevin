@@ -131,18 +131,24 @@ impl FirecrackerVmm {
                 sock_display.len()
             )));
         }
+        // Working directory is the VM root. Golden snapshots store drive paths
+        // relative to this directory (`rootfs.ext4`, `overlay.ext4`), so each
+        // restore opens its own copy. User namespaces are blocked on this host
+        // (`apparmor_restrict_unprivileged_userns`), so a mount namespace cannot
+        // remap absolute paths. Firecracker 1.16 `vsock_override` remaps the socket.
         let child = Command::new(&self.config.firecracker_bin)
             .arg("--api-sock")
             .arg(&layout.api_socket)
+            .current_dir(&layout.root_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(false)
             .spawn()
             .map_err(|err| VmmError::io(&self.config.firecracker_bin, err))?;
-        let pid = child.id().ok_or_else(|| {
-            VmmError::Process("firecracker spawn returned no pid".to_owned())
-        })?;
+        let pid = child
+            .id()
+            .ok_or_else(|| VmmError::Process("firecracker spawn returned no pid".to_owned()))?;
         // Reap in the background; capture stderr if Firecracker exits before the API is up.
         let (early_tx, mut early_rx) = tokio::sync::oneshot::channel::<String>();
         tokio::spawn(async move {
@@ -237,7 +243,9 @@ impl Vmm for FirecrackerVmm {
         stage_readonly_file(&spec.kernel_path, &layout.kernel_path).await?;
         stage_readonly_file(&spec.rootfs_path, &layout.rootfs_path).await?;
         reflink_copy(&spec.overlay_template_path, &layout.overlay_path).await?;
-        reflink_copy(&spec.profile_image_path, &layout.profile_path).await?;
+        if let Some(profile) = &spec.profile_image_path {
+            reflink_copy(profile, &layout.profile_path).await?;
+        }
 
         let pid = self
             .spawn_vmm(
@@ -266,11 +274,22 @@ impl Vmm for FirecrackerVmm {
         )
         .await?;
 
+        // Golden capture records relative drive names. Restore sets the process
+        // working directory to the new VM root, so those names open the new files.
+        let relative_drives = self.bare && spec.for_golden_snapshot;
+        let drive_path = |name: &str| -> String {
+            if relative_drives {
+                name.to_owned()
+            } else {
+                self.host_path(&layout, name)
+            }
+        };
+
         api.put_json(
             "/drives/rootfs",
             &json!({
                 "drive_id": "rootfs",
-                "path_on_host": self.host_path(&layout, CHROOT_ROOTFS_NAME),
+                "path_on_host": drive_path(CHROOT_ROOTFS_NAME),
                 "is_root_device": true,
                 "is_read_only": true,
             }),
@@ -281,23 +300,25 @@ impl Vmm for FirecrackerVmm {
             "/drives/overlay",
             &json!({
                 "drive_id": "overlay",
-                "path_on_host": self.host_path(&layout, CHROOT_OVERLAY_NAME),
+                "path_on_host": drive_path(CHROOT_OVERLAY_NAME),
                 "is_root_device": false,
                 "is_read_only": false,
             }),
         )
         .await?;
 
-        api.put_json(
-            "/drives/profile",
-            &json!({
-                "drive_id": "profile",
-                "path_on_host": self.host_path(&layout, CHROOT_PROFILE_NAME),
-                "is_root_device": false,
-                "is_read_only": false,
-            }),
-        )
-        .await?;
+        if spec.profile_image_path.is_some() {
+            api.put_json(
+                "/drives/profile",
+                &json!({
+                    "drive_id": "profile",
+                    "path_on_host": drive_path(CHROOT_PROFILE_NAME),
+                    "is_root_device": false,
+                    "is_read_only": false,
+                }),
+            )
+            .await?;
+        }
 
         api.put_json(
             "/machine-config",
@@ -356,6 +377,9 @@ impl Vmm for FirecrackerVmm {
             pid,
             chroot_root: layout.root_dir,
             api_socket: layout.api_socket,
+            snapshotted_vsock_path: spec
+                .for_golden_snapshot
+                .then(|| layout.vsock_socket.clone()),
             vsock_socket: layout.vsock_socket,
             state: VmState::Running,
         })
@@ -375,7 +399,9 @@ impl Vmm for FirecrackerVmm {
 
         stage_readonly_file(&spec.rootfs_path, &layout.rootfs_path).await?;
         reflink_copy(&spec.snapshot.overlay_path, &layout.overlay_path).await?;
-        reflink_copy(&spec.profile_image_path, &layout.profile_path).await?;
+        if let Some(profile) = &spec.profile_image_path {
+            reflink_copy(profile, &layout.profile_path).await?;
+        }
 
         let snap_state_dst = layout.root_dir.join("vmstate.snap");
         let snap_mem_dst = layout.root_dir.join("mem.snap");
@@ -406,16 +432,20 @@ impl Vmm for FirecrackerVmm {
             }),
         };
 
-        api.put_json(
-            "/snapshot/load",
-            &json!({
-                "snapshot_path": self.host_path(&layout, "vmstate.snap"),
-                "mem_backend": mem_backend,
-                "enable_diff_snapshots": true,
-                "resume_vm": true,
-            }),
-        )
-        .await?;
+        let mut load = json!({
+            "snapshot_path": self.host_path(&layout, "vmstate.snap"),
+            "mem_backend": mem_backend,
+            "enable_diff_snapshots": true,
+            "resume_vm": true,
+        });
+        if self.bare {
+            // The snapshot records the capture VM's socket. Give this VM its own.
+            load["vsock_override"] = json!({
+                "uds_path": layout.vsock_socket.display().to_string(),
+            });
+        }
+
+        api.put_json("/snapshot/load", &load).await?;
 
         Ok(VmHandle {
             vm_id: spec.vm_id.clone(),
@@ -423,6 +453,7 @@ impl Vmm for FirecrackerVmm {
             chroot_root: layout.root_dir,
             api_socket: layout.api_socket,
             vsock_socket: layout.vsock_socket,
+            snapshotted_vsock_path: spec.snapshot.vsock_uds_path.clone(),
             state: VmState::Running,
         })
     }
@@ -485,6 +516,7 @@ impl Vmm for FirecrackerVmm {
             mem_path: mem_dst,
             overlay_path: overlay_dst,
             snapshot_type: kind,
+            vsock_uds_path: handle.snapshotted_vsock_path.clone(),
         })
     }
 

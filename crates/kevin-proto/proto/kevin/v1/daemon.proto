@@ -28,6 +28,10 @@ service KevinDaemon {
   // Browser surface (BR-1..BR-4)
   rpc GetBrowserInfo(SessionIdRequest) returns (BrowserInfo);
   rpc RestartBrowser(RestartBrowserRequest) returns (BrowserInfo);
+  // Guest agent liveness + whether Chromium CDP is accepting connections.
+  rpc PingSession(SessionIdRequest) returns (PongResponse);
+  // Block until guest Chromium CDP accepts TCP, or until timeout_ms.
+  rpc WaitForBrowserReady(WaitForBrowserReadyRequest) returns (WaitResponse);
 
   // Shell & filesystem (SH-1..SH-3)
   rpc Exec(ExecRequest) returns (ExecResponse);
@@ -281,10 +285,25 @@ message WaitForWindowTitleRequest {
   uint64 timeout_ms = 3;
 }
 
+message WaitForBrowserReadyRequest {
+  string session_id = 1;
+  // Maximum time to wait for guest CDP (Chromium) to accept connections.
+  uint64 timeout_ms = 2;
+}
+
 message WaitResponse {
   bool matched = 1;
   string window_title = 2;
   uint64 elapsed_ms = 3;
+}
+
+message PingRequest {}
+
+message PongResponse {
+  string agent_version = 1;
+  uint64 uptime_ms = 2;
+  // True when guest Chromium CDP is accepting TCP on the configured address.
+  bool browser_ready = 3;
 }
 
 message ClipboardData {

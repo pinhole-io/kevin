@@ -22,6 +22,7 @@ message AgentRequest {
     DeleteFileRequest delete_file = 13;
     RestartBrowserRequest restart_browser = 14;
     ReseedAndSyncRequest reseed_and_sync = 15;
+    WaitForBrowserReadyRequest wait_for_browser_ready = 16;
   }
 }
 
@@ -41,13 +42,7 @@ message AgentResponse {
   }
 }
 
-message PingRequest {}
-
-message PongResponse {
-  string agent_version = 1;
-  uint64 uptime_ms = 2;
-  bool browser_ready = 3;
-}
+// PingRequest / PongResponse live in daemon.proto (shared with the host API).
 
 message ReseedAndSyncRequest {
   bytes entropy = 1;

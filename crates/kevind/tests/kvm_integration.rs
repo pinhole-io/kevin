@@ -22,7 +22,13 @@ fn nftables_and_ssrf_guards_are_fail_closed() {
 async fn fake_vmm_warm_pool_acquire_is_subsecond() {
     let tmp = tempfile::tempdir().unwrap();
     let vmm = std::sync::Arc::new(FakeVmm::new(tmp.path().join("vms")));
-    let pool = WarmPool::new(vmm, false);
+    let pool = WarmPool::new(
+        vmm,
+        false,
+        10_000,
+        10_000,
+        std::sync::Arc::new(kevind::pool::NoopReadyCheck),
+    );
     let tag = ImageTag::parse("debian-xfce-chromium:2026.12").unwrap();
     pool.configure(vec![PoolTargetConfig {
         image: tag.clone(),
@@ -80,7 +86,7 @@ async fn kvm_cold_boot_desktop_image() {
             kernel_path: manifest.kernel_path,
             rootfs_path: manifest.rootfs_path,
             overlay_template_path: manifest.overlay_template_path,
-            profile_image_path: manifest.blank_profile_path,
+            profile_image_path: Some(manifest.blank_profile_path),
             vcpus: 2,
             memory_mib: 2048,
             resolution: Resolution::WXGA,
@@ -90,6 +96,7 @@ async fn kvm_cold_boot_desktop_image() {
             jailer_uid: 10_000,
             jailer_gid: 10_000,
             balloon_mib: None,
+            for_golden_snapshot: false,
         })
         .await
         .expect("boot");

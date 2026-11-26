@@ -12,13 +12,13 @@ use kevin_proto::v1::{
     CreateSessionRequest, DeleteFileRequest, DirEntry, Empty, ExecRequest, ExecResponse,
     ExecStreamInput, ExecStreamOutput, FileBytesResponse, FileChunk, ForkSnapshotRequest,
     ListDirRequest, ListDirResponse, ListProfilesRequest, ListProfilesResponse,
-    ListSessionsRequest, ListSessionsResponse, LiveViewInfo, OperationProgress, ProfileIdRequest,
-    ProfileInfo, ReadFileRequest, RestartBrowserRequest, RestoreSessionRequest,
+    ListSessionsRequest, ListSessionsResponse, LiveViewInfo, OperationProgress, PongResponse,
+    ProfileIdRequest, ProfileInfo, ReadFileRequest, RestartBrowserRequest, RestoreSessionRequest,
     RevokeLiveViewRequest, ScreenshotRequest, ScreenshotResponse, SessionArtifacts, SessionEvent,
     SessionIdRequest, SessionInfo, SessionState, SnapshotSessionRequest, TerminateSessionResponse,
-    UploadFileChunk, WaitForSettleRequest, WaitForWindowTitleRequest, WaitResponse,
-    WarmPoolConfigRequest, WarmPoolImageStatus, WarmPoolStatus, WriteClipboardRequest,
-    WriteFileRequest, act_request,
+    UploadFileChunk, WaitForBrowserReadyRequest, WaitForSettleRequest, WaitForWindowTitleRequest,
+    WaitResponse, WarmPoolConfigRequest, WarmPoolImageStatus, WarmPoolStatus,
+    WriteClipboardRequest, WriteFileRequest, act_request,
 };
 use kevin_proto::{SessionId, SnapshotId};
 use tokio::net::UnixListener;
@@ -448,6 +448,38 @@ impl KevinDaemon for MockDaemon {
             matched: true,
             window_title: request.into_inner().substring,
             elapsed_ms: 5,
+        }))
+    }
+
+    async fn ping_session(
+        &self,
+        request: Request<SessionIdRequest>,
+    ) -> std::result::Result<Response<PongResponse>, Status> {
+        let id = request.into_inner().session_id;
+        let state = self.state.lock().await;
+        if !state.sessions.contains_key(&id) {
+            return Err(Status::not_found("session not found"));
+        }
+        Ok(Response::new(PongResponse {
+            agent_version: "mock".to_owned(),
+            uptime_ms: 1,
+            browser_ready: true,
+        }))
+    }
+
+    async fn wait_for_browser_ready(
+        &self,
+        request: Request<WaitForBrowserReadyRequest>,
+    ) -> std::result::Result<Response<WaitResponse>, Status> {
+        let id = request.into_inner().session_id;
+        let state = self.state.lock().await;
+        if !state.sessions.contains_key(&id) {
+            return Err(Status::not_found("session not found"));
+        }
+        Ok(Response::new(WaitResponse {
+            matched: true,
+            window_title: String::new(),
+            elapsed_ms: 1,
         }))
     }
 

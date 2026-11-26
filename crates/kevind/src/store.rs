@@ -503,6 +503,7 @@ mod tests {
             chroot_root: tmp.path().join("chroot"),
             api_socket: tmp.path().join("api.sock"),
             vsock_socket: tmp.path().join("vsock.sock"),
+            snapshotted_vsock_path: None,
             state: VmState::Running,
         };
         let row = SessionRow {

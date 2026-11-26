@@ -61,7 +61,8 @@ enum Commands {
         width: u32,
         #[arg(long, default_value_t = 800)]
         height: u32,
-        #[arg(long, default_value_t = 8)]
+        /// Seconds to wait for Chromium CDP before snapshotting.
+        #[arg(long, default_value_t = 90)]
         settle_secs: u64,
     },
     /// Print JSON metadata for a built image manifest.
@@ -124,7 +125,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let mut loaded = ImageManifest::load(&manifest).await?;
             let resolution = Resolution::new(width, height).validate()?;
-            let vmm = FirecrackerVmm::new(JailerConfig::default());
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            let chroot = home.join(".local/share/kevin/jailer");
+            tokio::fs::create_dir_all(&chroot).await?;
+            let vmm = FirecrackerVmm::bare(JailerConfig {
+                firecracker_bin: which_bin("firecracker"),
+                jailer_bin: which_bin("jailer"),
+                chroot_base_dir: chroot,
+                ..JailerConfig::default()
+            });
             let snap = capture_golden_snapshot(
                 &vmm,
                 &mut loaded,
@@ -133,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 memory_mib,
                 resolution,
                 Duration::from_secs(settle_secs),
+                true,
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&snap)?);
@@ -143,4 +155,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn which_bin(name: &str) -> PathBuf {
+    let mut search = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in path.to_string_lossy().split(':') {
+            if !dir.is_empty() {
+                search.push(PathBuf::from(dir));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        search.push(PathBuf::from(home).join(".local/bin"));
+    }
+    search.push(PathBuf::from("/usr/local/bin"));
+    search.push(PathBuf::from("/usr/bin"));
+    for dir in search {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(format!("/usr/local/bin/{name}"))
 }

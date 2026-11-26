@@ -573,12 +573,34 @@ fn find_window_title(
     root: xproto::Window,
     substring: &str,
 ) -> Result<Option<String>, DesktopError> {
+    let net_wm_name = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom);
+    let utf8_string = conn
+        .intern_atom(false, b"UTF8_STRING")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|r| r.atom);
+
     let mut stack = vec![root];
     let mut visited = 0_usize;
     while let Some(win) = stack.pop() {
         visited += 1;
         if visited > 1024 {
             break;
+        }
+        // Prefer EWMH `_NET_WM_NAME` (what Chromium sets); fall back to ICCCM `WM_NAME`.
+        if let (Some(atom), Some(utf8)) = (net_wm_name, utf8_string)
+            && let Ok(cookie) = conn.get_property(false, win, atom, utf8, 0, 256)
+            && let Ok(reply) = cookie.reply()
+            && !reply.value.is_empty()
+        {
+            let title = String::from_utf8_lossy(&reply.value).into_owned();
+            if title.contains(substring) {
+                return Ok(Some(title));
+            }
         }
         if let Ok(cookie) =
             conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 256)

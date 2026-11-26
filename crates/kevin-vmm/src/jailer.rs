@@ -150,6 +150,10 @@ impl ChrootLayout {
 
     /// Relocates API and vsock sockets under `$XDG_RUNTIME_DIR` (or `/tmp`) so bare
     /// Firecracker stays under the Unix `sockaddr_un` path length limit (~108 bytes).
+    ///
+    /// Uses the full UUID suffix from `vm_id` (not a truncated prefix). UUID v7
+    /// timestamps share a leading prefix when many IDs are minted in the same ms;
+    /// truncating that prefix caused concurrent bare boots to share one API socket.
     #[must_use]
     pub fn with_short_host_sockets(mut self, vm_id: &VmId) -> Self {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -158,12 +162,15 @@ impl ChrootLayout {
             .join("kevin")
             .join("fc");
         let _ = std::fs::create_dir_all(&base);
-        // Keep names short: `a-<12 hex>.sock` / `v-<12 hex>.sock`.
         let id = vm_id.as_str();
         let suffix = id.strip_prefix("vm-").unwrap_or(id);
-        let short: String = suffix.chars().take(12).collect();
-        self.api_socket = base.join(format!("a-{short}.sock"));
-        self.vsock_socket = base.join(format!("v-{short}.sock"));
+        self.api_socket = base.join(format!("a-{suffix}.sock"));
+        self.vsock_socket = base.join(format!("v-{suffix}.sock"));
+        debug_assert!(
+            self.api_socket.as_os_str().len() < 100,
+            "bare API socket path too long: {}",
+            self.api_socket.display()
+        );
         self
     }
 
@@ -300,6 +307,27 @@ mod tests {
             found.as_deref(),
             Some("user.slice/user-1000.slice/user@1000.service")
         );
+    }
+
+    #[test]
+    fn bare_host_sockets_use_full_vm_suffix() {
+        let cfg = JailerConfig::default();
+        // Same leading timestamp nibble as concurrent UUID v7 mints; unique tails.
+        let a = VmId::parse("vm-01a2165bef3500000000000000000001").expect("valid");
+        let b = VmId::parse("vm-01a2165bef3500000000000000000002").expect("valid");
+        let layout_a = ChrootLayout::for_vm(&cfg, &a).with_short_host_sockets(&a);
+        let layout_b = ChrootLayout::for_vm(&cfg, &b).with_short_host_sockets(&b);
+        assert_ne!(layout_a.api_socket, layout_b.api_socket);
+        assert!(
+            layout_a
+                .api_socket
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("0000000000000001")),
+            "expected full suffix in {}",
+            layout_a.api_socket.display()
+        );
+        assert!(layout_a.api_socket.as_os_str().len() < 100);
     }
 
     #[test]

@@ -5,12 +5,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use kevin_proto::v1::{WarmPoolImageStatus, WarmPoolStatus};
 use kevin_proto::{ImageTag, Resolution, VmId};
 use kevin_vmm::{RestoreSpec, SnapshotFiles, VmHandle, VmSpec, Vmm, generate_guest_mac};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+use crate::vsock_client::VsockRpcClient;
 
 use crate::network::VmNetns;
 
@@ -68,22 +71,66 @@ struct PoolInner {
     warming: HashMap<ImageTag, u32>,
 }
 
+/// Decides when a booted pool VM is safe to hand to `CreateSession`.
+#[async_trait]
+pub trait PoolReadyCheck: Send + Sync {
+    /// Returns when the guest agent and Chromium CDP are both up.
+    async fn wait_browser(&self, vsock: &std::path::Path) -> Result<(), String>;
+}
+
+/// Ready check that returns immediately. Used by tests with [`FakeVmm`].
+#[derive(Debug, Default)]
+pub struct NoopReadyCheck;
+
+#[async_trait]
+impl PoolReadyCheck for NoopReadyCheck {
+    async fn wait_browser(&self, _vsock: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Polls the guest until `Ping` reports `browser_ready`.
+#[derive(Debug, Default)]
+pub struct VsockReadyCheck;
+
+#[async_trait]
+impl PoolReadyCheck for VsockReadyCheck {
+    async fn wait_browser(&self, vsock: &std::path::Path) -> Result<(), String> {
+        VsockRpcClient::new(vsock)
+            .wait_until_browser_ready(Duration::from_secs(90))
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
+
 /// Thread-safe warm pool manager shared across gRPC handlers and the background refiller.
 #[derive(Clone)]
 pub struct WarmPool {
     inner: Arc<Mutex<PoolInner>>,
     vmm: Arc<dyn Vmm>,
     real_netns: bool,
+    jailer_uid: u32,
+    jailer_gid: u32,
+    ready_check: Arc<dyn PoolReadyCheck>,
 }
 
 impl WarmPool {
     /// Creates an empty warm pool backed by `vmm`.
     #[must_use]
-    pub fn new(vmm: Arc<dyn Vmm>, real_netns: bool) -> Self {
+    pub fn new(
+        vmm: Arc<dyn Vmm>,
+        real_netns: bool,
+        jailer_uid: u32,
+        jailer_gid: u32,
+        ready_check: Arc<dyn PoolReadyCheck>,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner::default())),
             vmm,
             real_netns,
+            jailer_uid,
+            jailer_gid,
+            ready_check,
         }
     }
 
@@ -260,56 +307,90 @@ impl WarmPool {
         let mut mac_seed = [0_u8; 4];
         let _ = getrandom::fill(&mut mac_seed);
 
-        let handle_res = if let Some(golden) = &cfg.golden_snapshot {
-            self.vmm
+        let restored = if let Some(golden) = &cfg.golden_snapshot {
+            match self
+                .vmm
                 .restore(&RestoreSpec {
                     vm_id: vm_id.clone(),
                     snapshot: golden.clone(),
                     rootfs_path: cfg.rootfs_path.clone(),
-                    profile_image_path: cfg.blank_profile_path.clone(),
+                    profile_image_path: None,
                     netns_path: netns.real.then(|| netns.path.clone()),
-                    jailer_uid: 10_000,
-                    jailer_gid: 10_000,
+                    jailer_uid: self.jailer_uid,
+                    jailer_gid: self.jailer_gid,
                     vcpus: cfg.vcpus,
                     memory_mib: cfg.memory_mib,
                     uffd_socket_path: None,
                 })
                 .await
+            {
+                Ok(handle) => Ok(handle),
+                Err(err) => {
+                    warn!(
+                        image = %cfg.image,
+                        "golden restore failed ({err}); cold-booting this pool VM"
+                    );
+                    self.boot_pool_vm(cfg, &vm_id, &netns, &mac_seed).await
+                }
+            }
         } else {
-            self.vmm
-                .boot(&VmSpec {
-                    vm_id: vm_id.clone(),
-                    kernel_path: cfg.kernel_path.clone(),
-                    rootfs_path: cfg.rootfs_path.clone(),
-                    overlay_template_path: cfg.overlay_template_path.clone(),
-                    profile_image_path: cfg.blank_profile_path.clone(),
-                    vcpus: cfg.vcpus,
-                    memory_mib: cfg.memory_mib,
-                    resolution: cfg.resolution,
-                    guest_mac: generate_guest_mac(&mac_seed),
-                    netns_path: netns.real.then(|| netns.path.clone()),
-                    guest_cid: 3,
-                    jailer_uid: 10_000,
-                    jailer_gid: 10_000,
-                    balloon_mib: None,
-                })
-                .await
+            warn!(
+                image = %cfg.image,
+                "warm pool fill is a full cold boot; no golden snapshot"
+            );
+            self.boot_pool_vm(cfg, &vm_id, &netns, &mac_seed).await
         };
 
-        match handle_res {
-            Ok(handle) => Ok(WarmVm {
-                image: cfg.image.clone(),
-                handle,
-                netns,
+        let handle = match restored {
+            Ok(handle) => handle,
+            Err(err) => {
+                netns.destroy().await;
+                return Err(err.to_string());
+            }
+        };
+
+        if let Err(err) = self.ready_check.wait_browser(&handle.vsock_socket).await {
+            let _ = self.vmm.destroy(&handle).await;
+            netns.destroy().await;
+            return Err(err);
+        }
+
+        Ok(WarmVm {
+            image: cfg.image.clone(),
+            handle,
+            netns,
+            vcpus: cfg.vcpus,
+            memory_mib: cfg.memory_mib,
+            resolution: cfg.resolution,
+        })
+    }
+
+    async fn boot_pool_vm(
+        &self,
+        cfg: &PoolTargetConfig,
+        vm_id: &VmId,
+        netns: &VmNetns,
+        mac_seed: &[u8; 4],
+    ) -> Result<VmHandle, kevin_vmm::VmmError> {
+        self.vmm
+            .boot(&VmSpec {
+                vm_id: vm_id.clone(),
+                kernel_path: cfg.kernel_path.clone(),
+                rootfs_path: cfg.rootfs_path.clone(),
+                overlay_template_path: cfg.overlay_template_path.clone(),
+                profile_image_path: None,
                 vcpus: cfg.vcpus,
                 memory_mib: cfg.memory_mib,
                 resolution: cfg.resolution,
-            }),
-            Err(err) => {
-                netns.destroy().await;
-                Err(err.to_string())
-            }
-        }
+                guest_mac: generate_guest_mac(mac_seed),
+                netns_path: netns.real.then(|| netns.path.clone()),
+                guest_cid: 3,
+                jailer_uid: self.jailer_uid,
+                jailer_gid: self.jailer_gid,
+                balloon_mib: None,
+                for_golden_snapshot: false,
+            })
+            .await
     }
 }
 
@@ -342,7 +423,7 @@ mod tests {
     async fn warm_pool_refills_acquires_and_drains_cleanly() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let vmm = Arc::new(FakeVmm::new(tmp.path().join("vms")));
-        let pool = WarmPool::new(vmm.clone(), false);
+        let pool = WarmPool::new(vmm.clone(), false, 10_000, 10_000, Arc::new(NoopReadyCheck));
         let tag = ImageTag::parse("debian-xfce-chromium:2026.12").expect("tag");
 
         pool.configure(vec![PoolTargetConfig {

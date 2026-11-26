@@ -62,8 +62,8 @@ pub struct VmSpec {
     pub rootfs_path: PathBuf,
     /// Host path to the pre-formatted overlay template image to reflink into the chroot.
     pub overlay_template_path: PathBuf,
-    /// Host path to an initial profile ext4 image (or blank formatted template when unattached).
-    pub profile_image_path: PathBuf,
+    /// Host path to a profile ext4 image. `None` skips `/dev/vdc` (no persistent profile).
+    pub profile_image_path: Option<PathBuf>,
     /// Number of vCPUs (`1..=16`).
     pub vcpus: u32,
     /// Guest RAM in MiB (`512..=16384`).
@@ -82,6 +82,10 @@ pub struct VmSpec {
     pub jailer_gid: u32,
     /// Optional virtio-balloon target in MiB (`None` disables ballooning by default).
     pub balloon_mib: Option<u32>,
+    /// Bare-mode golden capture. Drive paths are relative to the VM root so a
+    /// later restore can open a private copy by setting the process working
+    /// directory. The vsock socket stays on the short absolute host path.
+    pub for_golden_snapshot: bool,
 }
 
 /// Files produced by a VM snapshot operation.
@@ -95,6 +99,11 @@ pub struct SnapshotFiles {
     pub overlay_path: PathBuf,
     /// Snapshot mode (`Full` or `Diff`).
     pub snapshot_type: SnapshotType,
+    /// Vsock socket path configured at capture. Absent on older manifests.
+    /// Bare restore does not bind this path. It passes a new path via
+    /// Firecracker's `vsock_override`.
+    #[serde(default)]
+    pub vsock_uds_path: Option<PathBuf>,
 }
 
 /// Specification for restoring or forking a VM from [`SnapshotFiles`].
@@ -107,7 +116,8 @@ pub struct RestoreSpec {
     /// Host path to the matching read-only `rootfs.ext4`.
     pub rootfs_path: PathBuf,
     /// Host path to the profile block device image (`/dev/vdc`).
-    pub profile_image_path: PathBuf,
+    /// `None` means the snapshot has no profile drive.
+    pub profile_image_path: Option<PathBuf>,
     /// Optional path to the pre-created isolated VM network namespace.
     pub netns_path: Option<PathBuf>,
     /// Dedicated unprivileged UID for `jailer`.
@@ -135,6 +145,11 @@ pub struct VmHandle {
     pub api_socket: PathBuf,
     /// Host path to the Firecracker vsock Unix socket inside the chroot.
     pub vsock_socket: PathBuf,
+    /// Vsock path string stored in a snapshot of this VM, when this boot was
+    /// a golden capture. Absent for normal sessions and for handles written
+    /// before this field existed.
+    #[serde(default)]
+    pub snapshotted_vsock_path: Option<PathBuf>,
     /// Current VM execution state.
     pub state: VmState,
 }

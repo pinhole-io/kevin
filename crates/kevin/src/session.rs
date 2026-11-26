@@ -8,10 +8,10 @@ use bytes::Bytes;
 use futures_util::Stream;
 use kevin_proto::v1::kevin_daemon_client::KevinDaemonClient;
 use kevin_proto::v1::{
-    self, CreateLiveViewRequest, DeleteFileRequest, ExecRequest, ListDirRequest, ReadFileRequest,
-    RestartBrowserRequest, RevokeLiveViewRequest, ScreenshotRequest, SessionIdRequest,
-    SnapshotSessionRequest, UploadFileChunk, WaitForSettleRequest, WaitForWindowTitleRequest,
-    WriteClipboardRequest, WriteFileRequest,
+    self, CreateLiveViewRequest, DeleteFileRequest, ExecRequest, ListDirRequest, PongResponse,
+    ReadFileRequest, RestartBrowserRequest, RevokeLiveViewRequest, ScreenshotRequest,
+    SessionIdRequest, SnapshotSessionRequest, UploadFileChunk, WaitForBrowserReadyRequest,
+    WaitForSettleRequest, WaitForWindowTitleRequest, WriteClipboardRequest, WriteFileRequest,
 };
 use kevin_proto::{SessionId, SnapshotId};
 use tonic::transport::Channel;
@@ -143,6 +143,32 @@ impl Session {
             .await?
             .into_inner();
         Ok(resp.matched.then_some(resp.window_title))
+    }
+
+    /// Pings the guest agent (version, uptime, Chromium CDP readiness).
+    pub async fn ping(&self) -> Result<PongResponse> {
+        let mut client = self.rpc.clone();
+        let resp = client
+            .ping_session(SessionIdRequest {
+                session_id: self.id.as_str().to_owned(),
+            })
+            .await?;
+        Ok(resp.into_inner())
+    }
+
+    /// Waits until guest Chromium CDP accepts TCP connections, up to `timeout`.
+    ///
+    /// This is the preferred "browser is loaded" signal for boot timing.
+    pub async fn wait_for_browser_ready(&self, timeout: Duration) -> Result<bool> {
+        let mut client = self.rpc.clone();
+        let resp = client
+            .wait_for_browser_ready(WaitForBrowserReadyRequest {
+                session_id: self.id.as_str().to_owned(),
+                timeout_ms: timeout.as_millis().min(300_000) as u64,
+            })
+            .await?
+            .into_inner();
+        Ok(resp.matched)
     }
 
     /// Reads the current UTF-8 text from the guest clipboard.

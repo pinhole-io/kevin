@@ -57,6 +57,14 @@ test-kvm:
 spike sessions="10":
     KEVIN_SPIKE_SESSIONS="{{sessions}}" KEVIN_SOCKET="{{socket}}" ./scripts/rendering-spike.sh
 
+# Concurrently create N sessions and print create / wall timing.
+boot-timing sessions="50" warm_pool="true":
+    cargo run --release -p kevin --example boot_timing -- \
+        --socket "{{socket}}" \
+        --image "{{image_tag}}" \
+        --sessions "{{sessions}}" \
+        --warm-pool "{{warm_pool}}"
+
 # Run the 50-session soak harness against a running kevind instance.
 soak sessions="50" duration="86400":
     cargo run --release -p kevin --example soak_harness -- \
