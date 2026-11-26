@@ -337,7 +337,9 @@ impl WarmPool {
                     vm_id: vm_id.clone(),
                     snapshot: golden.clone(),
                     rootfs_path: cfg.rootfs_path.clone(),
-                    profile_image_path: None,
+                    profile_image_path: golden
+                        .has_profile_drive
+                        .then(|| cfg.blank_profile_path.clone()),
                     netns_path: netns.real.then(|| netns.path.clone()),
                     jailer_uid: self.jailer_uid,
                     jailer_gid: self.jailer_gid,

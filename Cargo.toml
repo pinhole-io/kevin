@@ -63,3 +63,15 @@ x11rb = { version = "0.13", default-features = false, features = ["shm", "xtest"
 [workspace.lints.clippy]
 expect_used = "warn"
 unwrap_used = "warn"
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

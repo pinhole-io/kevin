@@ -194,31 +194,74 @@ pub async fn delete_file(req: &DeleteFileRequest) -> Result<(), GuestOpError> {
     Ok(())
 }
 
-/// Restarts Chromium inside the guest without rebooting the VM (`BR-3`).
-pub async fn restart_browser(req: &RestartBrowserRequest) -> Result<(), GuestOpError> {
+const PROFILE_MOUNT_DIR: &str = "/run/profile";
+
+async fn stop_chromium() {
     let _ = Command::new("pkill")
         .args(["-TERM", "-f", "chromium"])
         .status()
         .await;
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    for _ in 0..10 {
+        let alive = Command::new("pgrep")
+            .args(["-f", "chromium"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !alive {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let _ = Command::new("pkill")
         .args(["-KILL", "-f", "chromium"])
         .status()
         .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+fn spawn_chromium(start_url: &str) -> Result<(), GuestOpError> {
+    let mut cmd = Command::new("su");
+    cmd.args([
+        "-p",
+        "-s",
+        "/bin/sh",
+        "agent",
+        "-c",
+        "exec /usr/local/bin/kevin-launch-chromium >/tmp/kevin-logs/chromium.log 2>&1",
+    ])
+    .env("HOME", "/home/agent")
+    .env("DISPLAY", ":1")
+    .env("KEVIN_CHROMIUM_PROFILE", PROFILE_MOUNT_DIR)
+    .env("KEVIN_START_URL", start_url)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let _ = cmd.spawn()?;
+    Ok(())
+}
+
+async fn is_profile_mounted() -> bool {
+    let Ok(mounts) = tokio::fs::read_to_string("/proc/mounts").await else {
+        return false;
+    };
+    mounts.lines().any(|line| {
+        let mut cols = line.split_whitespace();
+        cols.next() == Some("/dev/vdc") && cols.next() == Some(PROFILE_MOUNT_DIR)
+    })
+}
+
+/// Restarts Chromium inside the guest without rebooting the VM (`BR-3`).
+pub async fn restart_browser(req: &RestartBrowserRequest) -> Result<(), GuestOpError> {
+    stop_chromium().await;
 
     let start_url = if req.start_url.is_empty() {
         "about:blank"
     } else {
         req.start_url.as_str()
     };
-    let mut cmd = Command::new("/usr/local/bin/kevin-launch-chromium");
-    cmd.env("DISPLAY", ":1")
-        .env("KEVIN_START_URL", start_url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let _ = cmd.spawn()?;
-    Ok(())
+    spawn_chromium(start_url)
 }
 
 /// Applies post-restore/fork snapshot hygiene inside the guest (`LC-6`, Security):
@@ -248,12 +291,30 @@ pub async fn reseed_and_sync(req: &ReseedAndSyncRequest) -> Result<(), GuestOpEr
         }
     }
 
-    if req.mount_profile && Path::new("/dev/vdc").exists() {
-        let _ = tokio::fs::create_dir_all("/mnt/profile").await;
-        let _ = Command::new("mount")
-            .args(["/dev/vdc", "/mnt/profile"])
-            .status()
-            .await;
+    if req.mount_profile && Path::new("/dev/vdc").exists() && !is_profile_mounted().await {
+        stop_chromium().await;
+        tokio::fs::create_dir_all(PROFILE_MOUNT_DIR).await?;
+        let mount_out = Command::new("mount")
+            .args(["/dev/vdc", PROFILE_MOUNT_DIR])
+            .output()
+            .await?;
+        if !mount_out.status.success() {
+            return Err(GuestOpError::Io(std::io::Error::other(format!(
+                "mount /dev/vdc on {PROFILE_MOUNT_DIR} failed: {}",
+                String::from_utf8_lossy(&mount_out.stderr).trim()
+            ))));
+        }
+        let chown_out = Command::new("chown")
+            .args(["1000:1000", PROFILE_MOUNT_DIR])
+            .output()
+            .await?;
+        if !chown_out.status.success() {
+            return Err(GuestOpError::Io(std::io::Error::other(format!(
+                "chown {PROFILE_MOUNT_DIR} failed: {}",
+                String::from_utf8_lossy(&chown_out.stderr).trim()
+            ))));
+        }
+        spawn_chromium("about:blank")?;
     }
 
     Ok(())

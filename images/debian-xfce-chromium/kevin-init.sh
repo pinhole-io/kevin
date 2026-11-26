@@ -32,7 +32,7 @@ fi
 PROFILE_DIR="/run/profile"
 mkdir -p "${PROFILE_DIR}"
 chown 1000:1000 "${PROFILE_DIR}"
-if [ -b /dev/vdc ]; then
+if [ -b /dev/vdc ] && [ "${KEVIN_DEFER_PROFILE_MOUNT:-0}" != "1" ]; then
     if mount /dev/vdc "${PROFILE_DIR}" 2>/dev/null; then
         chown 1000:1000 "${PROFILE_DIR}"
     fi

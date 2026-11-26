@@ -50,6 +50,12 @@ impl Vmm for FakeVmm {
         tokio::fs::create_dir_all(&chroot_root)
             .await
             .map_err(|err| VmmError::io(&chroot_root, err))?;
+        if spec.profile_image_path.is_some() {
+            let profile = chroot_root.join(crate::types::CHROOT_PROFILE_NAME);
+            tokio::fs::write(&profile, b"fake-profile")
+                .await
+                .map_err(|err| VmmError::io(&profile, err))?;
+        }
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         let handle = VmHandle {
             vm_id: spec.vm_id.clone(),
@@ -131,7 +137,10 @@ impl Vmm for FakeVmm {
             overlay_path,
             snapshot_type: kind,
             vsock_uds_path: handle.snapshotted_vsock_path.clone(),
-            has_profile_drive: false,
+            has_profile_drive: handle
+                .chroot_root
+                .join(crate::types::CHROOT_PROFILE_NAME)
+                .is_file(),
         })
     }
 

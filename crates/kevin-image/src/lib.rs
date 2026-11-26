@@ -388,7 +388,8 @@ pub async fn capture_golden_snapshot(
         kernel_path: manifest.kernel_path.clone(),
         rootfs_path: manifest.rootfs_path.clone(),
         overlay_template_path: manifest.overlay_template_path.clone(),
-        profile_image_path: None,
+        profile_image_path: (manifest.variant == ImageVariant::Browser)
+            .then(|| manifest.blank_profile_path.clone()),
         vcpus,
         memory_mib,
         resolution,
@@ -536,6 +537,7 @@ mod tests {
         .await
         .expect("capture golden");
         assert!(snap.vmstate_path.exists());
+        assert!(snap.has_profile_drive);
         assert_eq!(vmm.live_count().await, 0);
 
         let reloaded = ImageManifest::load(&manifest_path).await.expect("reload");

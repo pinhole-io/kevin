@@ -260,10 +260,13 @@ impl Vmm for FirecrackerVmm {
             .await?;
 
         let api = FirecrackerApiClient::new(&layout.api_socket);
-        let boot_args = format!(
+        let mut boot_args = format!(
             "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/sbin/kevin-init KEVIN_WIDTH={} KEVIN_HEIGHT={}",
             spec.resolution.width, spec.resolution.height
         );
+        if spec.for_golden_snapshot && spec.profile_image_path.is_some() {
+            boot_args.push_str(" KEVIN_DEFER_PROFILE_MOUNT=1");
+        }
 
         api.put_json(
             "/boot-source",

@@ -432,13 +432,25 @@ impl SessionManager {
                     "guest agent not ready: {err}"
                 )))
             })?;
-        let _ = rpc
+        if let Err(err) = rpc
             .reseed_and_sync(
                 proxy.as_ref().and_then(|p| p.timezone.as_deref()),
                 proxy.as_ref().and_then(|p| p.locale.as_deref()),
                 profile_id.is_some(),
             )
-            .await;
+            .await
+        {
+            if let Some(pid) = &profile_id {
+                let _ = self.vmm.destroy(&handle).await;
+                netns.destroy().await;
+                let _ = self.profiles.release_lease(pid, &session_id).await;
+                let _ = self.store.clear_profile_lease(pid);
+                return Err(SessionError::Vmm(kevin_vmm::VmmError::Process(format!(
+                    "guest profile mount failed: {err}"
+                ))));
+            }
+            warn!(session_id = %session_id, "reseed_and_sync failed: {err}");
+        }
 
         let forwarder = if let Some(ref upstream) = proxy {
             self.spawn_proxy_for_netns(&netns, Arc::new(upstream.clone()))
@@ -581,20 +593,28 @@ impl SessionManager {
         let mut mac_seed = [0_u8; 4];
         let _ = getrandom::fill(&mut mac_seed);
 
-        // A profile disk changes the drive set. The golden snapshot has no
-        // `/dev/vdc`, so only a session without a profile can restore it.
-        let golden = if profile_image_path.is_none() {
-            paths.golden_snapshot.clone()
-        } else {
-            None
-        };
+        // A profile session can restore the golden snapshot when that snapshot
+        // includes an unmounted `/dev/vdc` slot. Older snapshots without a
+        // profile drive fall back to a cold boot.
+        let golden = paths
+            .golden_snapshot
+            .as_ref()
+            .filter(|snap| profile_image_path.is_none() || snap.has_profile_drive)
+            .cloned();
         let boot_res = if let Some(golden) = golden {
+            let restore_profile = if profile_image_path.is_some() {
+                profile_image_path
+            } else {
+                golden
+                    .has_profile_drive
+                    .then(|| paths.blank_profile_path.clone())
+            };
             self.vmm
                 .restore(&RestoreSpec {
                     vm_id: vm_id.clone(),
                     snapshot: golden,
                     rootfs_path: paths.rootfs_path.clone(),
-                    profile_image_path: None,
+                    profile_image_path: restore_profile,
                     netns_path: netns.real.then(|| netns.path.clone()),
                     jailer_uid: self.jailer_uid,
                     jailer_gid: self.jailer_gid,
@@ -692,6 +712,26 @@ impl SessionManager {
         if let Some(pid) = &session.profile_id {
             let sid = SessionId::parse(session_id)
                 .map_err(|e| SessionError::InvalidArgument(e.to_string()))?;
+            if session.handle.state == kevin_vmm::VmState::Running {
+                let flush_req = ExecRequest {
+                    session_id: String::new(),
+                    argv: vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "pkill -TERM -f chromium 2>/dev/null || true; i=0; while pgrep -f chromium >/dev/null 2>&1 && [ $i -lt 10 ]; do sleep 0.05; i=$((i + 1)); done; sync; umount /run/profile 2>/dev/null || sync".to_owned(),
+                    ],
+                    env: Vec::new(),
+                    cwd: String::new(),
+                    timeout_ms: 5_000,
+                };
+                let _ = session
+                    .rpc
+                    .call_with_timeout(
+                        agent_request::Payload::Exec(flush_req),
+                        Duration::from_secs(6),
+                    )
+                    .await;
+            }
             let disk = session
                 .handle
                 .chroot_root

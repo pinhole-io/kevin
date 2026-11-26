@@ -2,14 +2,18 @@
 //!
 //! Each profile is encrypted at rest with a per-profile 256-bit ChaCha20-Poly1305 key derived
 //! from the host master key. Plaintext staging volumes are wiped from disk on lease release.
+//!
+//! New volumes are stored in sparse chunked `KVP2` format so zero holes in ext4 images are not
+//! encrypted or written to disk. Legacy `KVP1` blobs remain readable.
 
 use std::collections::HashMap;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use kevin_proto::{ProfileId, SessionId};
 use secrecy::{ExposeSecret, SecretBox};
@@ -17,8 +21,13 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-const PROFILE_MAGIC: &[u8; 4] = b"KVP1";
+const PROFILE_MAGIC_V1: &[u8; 4] = b"KVP1";
+const PROFILE_MAGIC_V2: &[u8; 4] = b"KVP2";
 const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const KVP2_CHUNK_SIZE: usize = 64 * 1024;
+const KVP2_MAX_TOTAL_LEN: u64 = 16 * 1024 * 1024 * 1024;
+static ZERO_CHUNK: [u8; KVP2_CHUNK_SIZE] = [0_u8; KVP2_CHUNK_SIZE];
 
 /// Error returned by [`ProfileStore`] operations.
 #[derive(Debug, Error)]
@@ -118,16 +127,30 @@ impl ProfileStore {
 
         let staged_path = self.staged_path(profile_id, session_id);
         let enc_path = self.encrypted_path(profile_id);
-        if enc_path.is_file() {
-            let ciphertext = tokio::fs::read(&enc_path).await?;
-            let plaintext = self.decrypt_profile(profile_id, &ciphertext)?;
-            tokio::fs::write(&staged_path, plaintext).await?;
+        let stage_res: Result<(), ProfileError> = if enc_path.is_file() {
+            let key = self.derive_profile_key(profile_id);
+            let pid = profile_id.clone();
+            let enc = enc_path.clone();
+            let dst = staged_path.clone();
+            tokio::task::spawn_blocking(move || decrypt_file_to_sparse(&key, &pid, &enc, &dst))
+                .await
+                .map_err(|e| ProfileError::Io(io::Error::other(e.to_string())))?
         } else if let Some(template) = blank_template
             && template.is_file()
         {
-            tokio::fs::copy(template, &staged_path).await?;
+            sparse_copy(template, &staged_path).await
         } else {
-            tokio::fs::write(&staged_path, Vec::<u8>::new()).await?;
+            tokio::fs::write(&staged_path, Vec::<u8>::new())
+                .await
+                .map_err(ProfileError::from)
+        };
+
+        if let Err(err) = stage_res {
+            let mut leases = self.leases.lock().await;
+            if leases.get(profile_id) == Some(session_id) {
+                leases.remove(profile_id);
+            }
+            return Err(err);
         }
 
         #[cfg(unix)]
@@ -157,18 +180,7 @@ impl ProfileStore {
         if let Some(parent) = staged.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let status = tokio::process::Command::new("cp")
-            .args(["--reflink=auto", "--sparse=always"])
-            .arg(guest_disk)
-            .arg(&staged)
-            .status()
-            .await?;
-        if !status.success() {
-            return Err(ProfileError::Io(io::Error::other(format!(
-                "cp profile disk exited with {status}"
-            ))));
-        }
-        Ok(())
+        sparse_copy(guest_disk, &staged).await
     }
 
     /// Re-encrypts the staged profile volume back to disk, wipes the plaintext cache, and releases the lease.
@@ -179,11 +191,15 @@ impl ProfileStore {
     ) -> Result<(), ProfileError> {
         let staged_path = self.staged_path(profile_id, session_id);
         if staged_path.is_file() {
-            let plaintext = tokio::fs::read(&staged_path).await?;
-            let ciphertext = self.encrypt_profile(profile_id, &plaintext)?;
             let enc_path = self.encrypted_path(profile_id);
             let tmp = enc_path.with_extension("enc.tmp");
-            tokio::fs::write(&tmp, ciphertext).await?;
+            let key = self.derive_profile_key(profile_id);
+            let pid = profile_id.clone();
+            let src = staged_path.clone();
+            let dst_tmp = tmp.clone();
+            tokio::task::spawn_blocking(move || encrypt_file_kvp2(&key, &pid, &src, &dst_tmp))
+                .await
+                .map_err(|e| ProfileError::Io(io::Error::other(e.to_string())))??;
             tokio::fs::rename(&tmp, &enc_path).await?;
             wipe_and_remove(&staged_path).await;
         }
@@ -265,8 +281,11 @@ impl ProfileStore {
         if !enc_path.is_file() {
             return Err(ProfileError::NotFound(profile_id.as_str().to_owned()));
         }
-        let ciphertext = tokio::fs::read(&enc_path).await?;
-        self.decrypt_profile(profile_id, &ciphertext)
+        let key = self.derive_profile_key(profile_id);
+        let pid = profile_id.clone();
+        tokio::task::spawn_blocking(move || decrypt_file_to_vec(&key, &pid, &enc_path))
+            .await
+            .map_err(|e| ProfileError::Io(io::Error::other(e.to_string())))?
     }
 
     /// Deletes an unleased encrypted profile volume (`ST-3`).
@@ -307,44 +326,384 @@ impl ProfileStore {
         hasher.update(profile_id.as_str().as_bytes());
         hasher.finalize().into()
     }
+}
 
-    fn encrypt_profile(
-        &self,
-        profile_id: &ProfileId,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, ProfileError> {
-        let key = self.derive_profile_key(profile_id);
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        let mut nonce_bytes = [0_u8; NONCE_LEN];
-        getrandom::fill(&mut nonce_bytes).map_err(|e| ProfileError::Crypto(e.to_string()))?;
-        let ciphertext = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-            .map_err(|e| ProfileError::Crypto(e.to_string()))?;
+async fn sparse_copy(src: &Path, dst: &Path) -> Result<(), ProfileError> {
+    let status = tokio::process::Command::new("cp")
+        .args(["--reflink=auto", "--sparse=always"])
+        .arg(src)
+        .arg(dst)
+        .status()
+        .await?;
+    if !status.success() {
+        return Err(ProfileError::Io(io::Error::other(format!(
+            "cp profile disk exited with {status}"
+        ))));
+    }
+    Ok(())
+}
 
-        let mut out = Vec::with_capacity(PROFILE_MAGIC.len() + NONCE_LEN + ciphertext.len());
-        out.extend_from_slice(PROFILE_MAGIC);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
+fn chunk_nonce(base: &[u8; NONCE_LEN], counter: u64) -> [u8; NONCE_LEN] {
+    let mut out = *base;
+    for (slot, byte) in out[4..12].iter_mut().zip(counter.to_le_bytes()) {
+        *slot ^= byte;
+    }
+    out
+}
+
+fn header_aad(profile_id: &ProfileId) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(9 + profile_id.as_str().len());
+    aad.extend_from_slice(b"KVP2:hdr:");
+    aad.extend_from_slice(profile_id.as_str().as_bytes());
+    aad
+}
+
+fn chunk_aad(profile_id: &ProfileId, chunk_idx: u64) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(18 + profile_id.as_str().len());
+    aad.extend_from_slice(b"KVP2:chk:");
+    aad.extend_from_slice(profile_id.as_str().as_bytes());
+    aad.push(b':');
+    aad.extend_from_slice(&chunk_idx.to_le_bytes());
+    aad
+}
+
+/// Streams `src_path` in 64 KiB chunks into sparse chunked `KVP2` ciphertext at `dst_path`.
+///
+/// Only non-zero chunks are encrypted and stored; the authenticated header records `total_len`
+/// and the allocation bitmap so holes are restored without tampering.
+fn encrypt_file_kvp2(
+    key: &[u8; 32],
+    profile_id: &ProfileId,
+    src_path: &Path,
+    dst_path: &Path,
+) -> Result<(), ProfileError> {
+    let src_file = File::open(src_path)?;
+    let total_len = src_file.metadata()?.len();
+    if total_len > KVP2_MAX_TOTAL_LEN {
+        return Err(ProfileError::Crypto(format!(
+            "profile volume exceeds maximum supported size ({total_len} bytes)"
+        )));
     }
 
-    fn decrypt_profile(
-        &self,
-        profile_id: &ProfileId,
-        blob: &[u8],
-    ) -> Result<Vec<u8>, ProfileError> {
-        if blob.len() < PROFILE_MAGIC.len() + NONCE_LEN || &blob[..4] != PROFILE_MAGIC {
+    let chunk_count = total_len.div_ceil(KVP2_CHUNK_SIZE as u64) as usize;
+    let bitmap_len = chunk_count.div_ceil(8);
+    let mut bitmap = vec![0_u8; bitmap_len];
+
+    let mut base_nonce = [0_u8; NONCE_LEN];
+    getrandom::fill(&mut base_nonce).map_err(|e| ProfileError::Crypto(e.to_string()))?;
+    let cipher = ChaCha20Poly1305::new(key.into());
+
+    let hdr_plain_len = 8 + 4 + bitmap_len;
+    let hdr_ct_len = hdr_plain_len + TAG_LEN;
+    let hdr_offset = (PROFILE_MAGIC_V2.len() + NONCE_LEN + 4 + hdr_ct_len) as u64;
+
+    let mut dst_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(dst_path)?;
+    dst_file.seek(SeekFrom::Start(hdr_offset))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, dst_file);
+
+    let mut reader = BufReader::with_capacity(256 * 1024, src_file);
+    let mut buf = vec![0_u8; KVP2_CHUNK_SIZE];
+    let mut remaining = total_len;
+    let mut chunk_idx: u64 = 0;
+
+    while remaining > 0 {
+        let want = remaining.min(KVP2_CHUNK_SIZE as u64) as usize;
+        reader.read_exact(&mut buf[..want])?;
+        if buf[..want] != ZERO_CHUNK[..want] {
+            let idx = chunk_idx as usize;
+            bitmap[idx / 8] |= 1 << (idx % 8);
+            let nonce = chunk_nonce(&base_nonce, chunk_idx + 1);
+            let aad = chunk_aad(profile_id, chunk_idx);
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &buf[..want],
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| ProfileError::Crypto(e.to_string()))?;
+            let ct_len = u32::try_from(ct.len())
+                .map_err(|_| ProfileError::Crypto("chunk ciphertext overflow".to_owned()))?;
+            writer.write_all(&ct_len.to_le_bytes())?;
+            writer.write_all(&ct)?;
+        }
+        remaining -= want as u64;
+        chunk_idx += 1;
+    }
+
+    let mut hdr_plain = Vec::with_capacity(hdr_plain_len);
+    hdr_plain.extend_from_slice(&total_len.to_le_bytes());
+    hdr_plain.extend_from_slice(&(KVP2_CHUNK_SIZE as u32).to_le_bytes());
+    hdr_plain.extend_from_slice(&bitmap);
+    let hdr_aad = header_aad(profile_id);
+    let hdr_ct = cipher
+        .encrypt(
+            Nonce::from_slice(&base_nonce),
+            Payload {
+                msg: &hdr_plain,
+                aad: &hdr_aad,
+            },
+        )
+        .map_err(|e| ProfileError::Crypto(e.to_string()))?;
+
+    let mut dst_file = writer
+        .into_inner()
+        .map_err(|e| ProfileError::Io(e.into_error()))?;
+    dst_file.seek(SeekFrom::Start(0))?;
+    dst_file.write_all(PROFILE_MAGIC_V2)?;
+    dst_file.write_all(&base_nonce)?;
+    let hdr_ct_u32 = u32::try_from(hdr_ct.len())
+        .map_err(|_| ProfileError::Crypto("header ciphertext overflow".to_owned()))?;
+    dst_file.write_all(&hdr_ct_u32.to_le_bytes())?;
+    dst_file.write_all(&hdr_ct)?;
+    dst_file.flush()?;
+    Ok(())
+}
+
+struct Kvp2Header {
+    base_nonce: [u8; NONCE_LEN],
+    total_len: u64,
+    chunk_size: usize,
+    chunk_count: u64,
+    bitmap: Vec<u8>,
+}
+
+fn read_kvp2_header(
+    reader: &mut BufReader<File>,
+    cipher: &ChaCha20Poly1305,
+    profile_id: &ProfileId,
+) -> Result<Kvp2Header, ProfileError> {
+    let mut base_nonce = [0_u8; NONCE_LEN];
+    reader
+        .read_exact(&mut base_nonce)
+        .map_err(|_| ProfileError::Crypto("invalid encrypted profile header".to_owned()))?;
+    let mut len_buf = [0_u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|_| ProfileError::Crypto("invalid encrypted profile header".to_owned()))?;
+    let hdr_ct_len = u32::from_le_bytes(len_buf) as usize;
+    let max_chunks = KVP2_MAX_TOTAL_LEN.div_ceil(KVP2_CHUNK_SIZE as u64) as usize;
+    let max_hdr_len = 8 + 4 + max_chunks.div_ceil(8) + TAG_LEN;
+    if hdr_ct_len < 8 + 4 + TAG_LEN || hdr_ct_len > max_hdr_len {
+        return Err(ProfileError::Crypto(
+            "invalid encrypted profile header".to_owned(),
+        ));
+    }
+    let mut hdr_ct = vec![0_u8; hdr_ct_len];
+    reader
+        .read_exact(&mut hdr_ct)
+        .map_err(|_| ProfileError::Crypto("truncated encrypted profile header".to_owned()))?;
+
+    let aad = header_aad(profile_id);
+    let hdr_plain = cipher
+        .decrypt(
+            Nonce::from_slice(&base_nonce),
+            Payload {
+                msg: &hdr_ct,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| ProfileError::Crypto("profile authentication tag mismatch".to_owned()))?;
+    if hdr_plain.len() < 12 {
+        return Err(ProfileError::Crypto(
+            "invalid encrypted profile header".to_owned(),
+        ));
+    }
+    let total_len = u64::from_le_bytes(hdr_plain[0..8].try_into().unwrap_or([0; 8]));
+    let chunk_size = u32::from_le_bytes(hdr_plain[8..12].try_into().unwrap_or([0; 4])) as usize;
+    if chunk_size != KVP2_CHUNK_SIZE || total_len > KVP2_MAX_TOTAL_LEN {
+        return Err(ProfileError::Crypto(
+            "invalid encrypted profile header".to_owned(),
+        ));
+    }
+    let chunk_count = total_len.div_ceil(chunk_size as u64);
+    let expected_bitmap_len = (chunk_count as usize).div_ceil(8);
+    let bitmap = hdr_plain[12..].to_vec();
+    if bitmap.len() != expected_bitmap_len {
+        return Err(ProfileError::Crypto(
+            "invalid encrypted profile header".to_owned(),
+        ));
+    }
+    let rem_bits = (chunk_count as usize) % 8;
+    if rem_bits != 0 {
+        let unused_mask = !((1_u8 << rem_bits) - 1);
+        if bitmap.last().copied().unwrap_or(0) & unused_mask != 0 {
             return Err(ProfileError::Crypto(
                 "invalid encrypted profile header".to_owned(),
             ));
         }
-        let nonce = Nonce::from_slice(&blob[4..4 + NONCE_LEN]);
-        let key = self.derive_profile_key(profile_id);
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        cipher
-            .decrypt(nonce, &blob[4 + NONCE_LEN..])
-            .map_err(|_| ProfileError::Crypto("profile authentication tag mismatch".to_owned()))
     }
+
+    Ok(Kvp2Header {
+        base_nonce,
+        total_len,
+        chunk_size,
+        chunk_count,
+        bitmap,
+    })
+}
+
+fn decrypt_kvp2_chunks<F>(
+    reader: &mut BufReader<File>,
+    cipher: &ChaCha20Poly1305,
+    profile_id: &ProfileId,
+    hdr: &Kvp2Header,
+    mut on_chunk: F,
+) -> Result<(), ProfileError>
+where
+    F: FnMut(u64, &[u8]) -> Result<(), ProfileError>,
+{
+    let mut len_buf = [0_u8; 4];
+    let mut ct_buf = Vec::with_capacity(hdr.chunk_size + TAG_LEN);
+
+    for chunk_idx in 0..hdr.chunk_count {
+        let idx = chunk_idx as usize;
+        if (hdr.bitmap[idx / 8] & (1 << (idx % 8))) == 0 {
+            continue;
+        }
+        let offset = chunk_idx * hdr.chunk_size as u64;
+        let expected_plain = (hdr.total_len - offset).min(hdr.chunk_size as u64) as usize;
+        let expected_ct = expected_plain + TAG_LEN;
+
+        reader
+            .read_exact(&mut len_buf)
+            .map_err(|_| ProfileError::Crypto("truncated encrypted profile chunk".to_owned()))?;
+        let ct_len = u32::from_le_bytes(len_buf) as usize;
+        if ct_len != expected_ct {
+            return Err(ProfileError::Crypto(
+                "invalid encrypted profile chunk length".to_owned(),
+            ));
+        }
+        ct_buf.resize(ct_len, 0);
+        reader
+            .read_exact(&mut ct_buf)
+            .map_err(|_| ProfileError::Crypto("truncated encrypted profile chunk".to_owned()))?;
+
+        let nonce = chunk_nonce(&hdr.base_nonce, chunk_idx + 1);
+        let aad = chunk_aad(profile_id, chunk_idx);
+        let plain = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ct_buf,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| ProfileError::Crypto("profile authentication tag mismatch".to_owned()))?;
+        on_chunk(offset, &plain)?;
+    }
+
+    let mut trailing = [0_u8; 1];
+    if reader.read(&mut trailing)? != 0 {
+        return Err(ProfileError::Crypto(
+            "unexpected trailing bytes in encrypted profile".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn decrypt_kvp1_blob(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, ProfileError> {
+    if blob.len() < PROFILE_MAGIC_V1.len() + NONCE_LEN || &blob[..4] != PROFILE_MAGIC_V1 {
+        return Err(ProfileError::Crypto(
+            "invalid encrypted profile header".to_owned(),
+        ));
+    }
+    let nonce = Nonce::from_slice(&blob[4..4 + NONCE_LEN]);
+    let cipher = ChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(nonce, &blob[4 + NONCE_LEN..])
+        .map_err(|_| ProfileError::Crypto("profile authentication tag mismatch".to_owned()))
+}
+
+fn decrypt_file_to_sparse(
+    key: &[u8; 32],
+    profile_id: &ProfileId,
+    enc_path: &Path,
+    dst_path: &Path,
+) -> Result<(), ProfileError> {
+    let mut file = File::open(enc_path)?;
+    let mut magic = [0_u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|_| ProfileError::Crypto("invalid encrypted profile header".to_owned()))?;
+
+    if &magic == PROFILE_MAGIC_V1 {
+        file.seek(SeekFrom::Start(0))?;
+        let mut blob = Vec::new();
+        file.read_to_end(&mut blob)?;
+        let plaintext = decrypt_kvp1_blob(key, &blob)?;
+        std::fs::write(dst_path, plaintext)?;
+        return Ok(());
+    }
+    if &magic != PROFILE_MAGIC_V2 {
+        return Err(ProfileError::Crypto(
+            "invalid encrypted profile header".to_owned(),
+        ));
+    }
+
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let hdr = read_kvp2_header(&mut reader, &cipher, profile_id)?;
+
+    let mut dst = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(dst_path)?;
+    dst.set_len(hdr.total_len)?;
+
+    let res = decrypt_kvp2_chunks(&mut reader, &cipher, profile_id, &hdr, |offset, plain| {
+        dst.seek(SeekFrom::Start(offset))?;
+        dst.write_all(plain)?;
+        Ok(())
+    });
+    if let Err(err) = res {
+        drop(dst);
+        let _ = std::fs::remove_file(dst_path);
+        return Err(err);
+    }
+    dst.flush()?;
+    Ok(())
+}
+
+fn decrypt_file_to_vec(
+    key: &[u8; 32],
+    profile_id: &ProfileId,
+    enc_path: &Path,
+) -> Result<Vec<u8>, ProfileError> {
+    let mut file = File::open(enc_path)?;
+    let mut magic = [0_u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|_| ProfileError::Crypto("invalid encrypted profile header".to_owned()))?;
+
+    if &magic == PROFILE_MAGIC_V1 {
+        file.seek(SeekFrom::Start(0))?;
+        let mut blob = Vec::new();
+        file.read_to_end(&mut blob)?;
+        return decrypt_kvp1_blob(key, &blob);
+    }
+    if &magic != PROFILE_MAGIC_V2 {
+        return Err(ProfileError::Crypto(
+            "invalid encrypted profile header".to_owned(),
+        ));
+    }
+
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let hdr = read_kvp2_header(&mut reader, &cipher, profile_id)?;
+    let total = usize::try_from(hdr.total_len)
+        .map_err(|_| ProfileError::Crypto("profile exceeds addressable memory".to_owned()))?;
+    let mut out = vec![0_u8; total];
+    decrypt_kvp2_chunks(&mut reader, &cipher, profile_id, &hdr, |offset, plain| {
+        let start = offset as usize;
+        out[start..start + plain.len()].copy_from_slice(plain);
+        Ok(())
+    })?;
+    Ok(out)
 }
 
 fn load_or_create_master_key(key_path: &Path) -> Result<SecretBox<[u8; 32]>, ProfileError> {
@@ -420,10 +779,11 @@ mod tests {
         store.release_lease(&pid, &s1).await.expect("release s1");
         assert!(!staged.exists());
 
-        // Ciphertext on disk must not contain plaintext cookies.
+        // Ciphertext on disk must not contain plaintext cookies and uses KVP2.
         let enc_bytes = tokio::fs::read(tmp.path().join("profiles/acct-42.enc"))
             .await
             .expect("read enc");
+        assert_eq!(&enc_bytes[..4], PROFILE_MAGIC_V2);
         assert!(!enc_bytes.windows(7).any(|w| w == b"cookies"));
 
         // Export returns original decrypted bytes.
@@ -442,5 +802,147 @@ mod tests {
         store.release_lease(&pid, &s2).await.expect("release s2");
         store.delete(&pid).await.expect("delete");
         assert!(store.export(&pid).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn kvp2_skips_sparse_holes_and_preserves_size() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = ProfileStore::open(tmp.path()).expect("open store");
+        let pid = ProfileId::parse("sparse-1").expect("pid");
+        let s1 = SessionId::generate();
+        let s2 = SessionId::generate();
+
+        let staged = store.acquire_lease(&pid, &s1, None).await.expect("lease");
+        // Write a 4 MiB sparse file with two non-zero 64 KiB chunks.
+        let total = 4 * 1024 * 1024_u64;
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&staged)
+                .expect("open staged");
+            f.set_len(total).expect("set_len");
+            f.seek(SeekFrom::Start(0)).expect("seek 0");
+            f.write_all(b"head-marker").expect("write head");
+            f.seek(SeekFrom::Start(3 * 1024 * 1024)).expect("seek tail");
+            f.write_all(b"tail-marker").expect("write tail");
+        }
+        store.release_lease(&pid, &s1).await.expect("release");
+
+        let enc_path = tmp.path().join("profiles/sparse-1.enc");
+        let enc_len = std::fs::metadata(&enc_path).expect("meta").len();
+        assert!(
+            enc_len < 256 * 1024,
+            "sparse ciphertext should skip zero holes, got {enc_len} bytes"
+        );
+
+        let staged2 = store.acquire_lease(&pid, &s2, None).await.expect("lease 2");
+        let meta = std::fs::metadata(&staged2).expect("staged2 meta");
+        assert_eq!(meta.len(), total);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert!(
+                meta.blocks() * 512 < total / 2,
+                "restored staged file should stay sparse on disk"
+            );
+        }
+
+        let mut f = File::open(&staged2).expect("open staged2");
+        let mut head = [0_u8; 11];
+        f.read_exact(&mut head).expect("read head");
+        assert_eq!(&head, b"head-marker");
+        f.seek(SeekFrom::Start(1024 * 1024)).expect("seek hole");
+        let mut hole = [1_u8; 16];
+        f.read_exact(&mut hole).expect("read hole");
+        assert_eq!(hole, [0_u8; 16]);
+        f.seek(SeekFrom::Start(3 * 1024 * 1024)).expect("seek tail");
+        let mut tail = [0_u8; 11];
+        f.read_exact(&mut tail).expect("read tail");
+        assert_eq!(&tail, b"tail-marker");
+
+        store.release_lease(&pid, &s2).await.expect("release 2");
+    }
+
+    #[tokio::test]
+    async fn kvp1_legacy_blobs_still_decrypt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = ProfileStore::open(tmp.path()).expect("open store");
+        let pid = ProfileId::parse("legacy-v1").expect("pid");
+        let key = store.derive_profile_key(&pid);
+        let cipher = ChaCha20Poly1305::new((&key).into());
+        let nonce = [7_u8; NONCE_LEN];
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), b"legacy-payload".as_slice())
+            .expect("encrypt v1");
+        let mut blob = Vec::new();
+        blob.extend_from_slice(PROFILE_MAGIC_V1);
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ct);
+        std::fs::write(tmp.path().join("profiles/legacy-v1.enc"), &blob).expect("write v1");
+
+        let exported = store.export(&pid).await.expect("export v1");
+        assert_eq!(exported, b"legacy-payload");
+
+        let s1 = SessionId::generate();
+        let staged = store
+            .acquire_lease(&pid, &s1, None)
+            .await
+            .expect("lease v1");
+        assert_eq!(
+            std::fs::read(&staged).expect("read staged"),
+            b"legacy-payload"
+        );
+        store.release_lease(&pid, &s1).await.expect("release v1");
+    }
+
+    #[tokio::test]
+    async fn kvp2_rejects_tampered_header_truncated_and_swapped_chunks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = ProfileStore::open(tmp.path()).expect("open store");
+        let pid = ProfileId::parse("tamper-1").expect("pid");
+        let s1 = SessionId::generate();
+
+        let staged = store.acquire_lease(&pid, &s1, None).await.expect("lease");
+        let mut data = vec![0_u8; 2 * KVP2_CHUNK_SIZE];
+        data[0] = 0xAA;
+        data[KVP2_CHUNK_SIZE] = 0xBB;
+        std::fs::write(&staged, &data).expect("write");
+        store.release_lease(&pid, &s1).await.expect("release");
+
+        let enc_path = tmp.path().join("profiles/tamper-1.enc");
+        let orig = std::fs::read(&enc_path).expect("read enc");
+
+        // 1. Flip a byte inside the encrypted header (covers bitmap / total_len).
+        let mut bad_hdr = orig.clone();
+        bad_hdr[22] ^= 0x01;
+        std::fs::write(&enc_path, &bad_hdr).expect("write bad hdr");
+        assert!(matches!(
+            store.export(&pid).await,
+            Err(ProfileError::Crypto(_))
+        ));
+
+        // 2. Truncate the last chunk.
+        let truncated = &orig[..orig.len() - 10];
+        std::fs::write(&enc_path, truncated).expect("write truncated");
+        assert!(matches!(
+            store.export(&pid).await,
+            Err(ProfileError::Crypto(_))
+        ));
+
+        // 3. Swap the two encrypted chunks (AAD/nonce bind chunk index).
+        let hdr_ct_len = u32::from_le_bytes(orig[16..20].try_into().unwrap()) as usize;
+        let chunks_start = 20 + hdr_ct_len;
+        let chunk_record_len = 4 + KVP2_CHUNK_SIZE + TAG_LEN;
+        assert_eq!(orig.len(), chunks_start + 2 * chunk_record_len);
+        let mut swapped = orig[..chunks_start].to_vec();
+        swapped.extend_from_slice(&orig[chunks_start + chunk_record_len..]);
+        swapped.extend_from_slice(&orig[chunks_start..chunks_start + chunk_record_len]);
+        std::fs::write(&enc_path, &swapped).expect("write swapped");
+        assert!(matches!(
+            store.export(&pid).await,
+            Err(ProfileError::Crypto(_))
+        ));
     }
 }
