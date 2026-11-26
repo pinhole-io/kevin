@@ -264,6 +264,14 @@ impl SessionSpec {
         }
     }
 
+    /// Creates a headless coding session with the same default sizing as [`Self::desktop`].
+    ///
+    /// The coding image has no display and no Chromium profile. Video recording stays off.
+    #[must_use]
+    pub fn coding(image: impl Into<String>) -> Self {
+        Self::desktop(image)
+    }
+
     /// Sets the number of virtual CPUs (`1..=16`).
     #[must_use]
     pub const fn vcpus(mut self, count: u32) -> Self {

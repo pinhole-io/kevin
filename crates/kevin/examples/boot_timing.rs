@@ -1,7 +1,7 @@
-//! Concurrent boot timing: create N sessions and wait until Chromium CDP is ready.
+//! Concurrent boot timing for the browser image and the coding image.
 //!
-//! Reports wall / per-session latency from request start until guest Chromium
-//! accepts CDP connections (`Session::wait_for_browser_ready`).
+//! `--case browser` waits until Chromium CDP accepts. `--case coding` waits until
+//! the guest agent answers. `--case both` runs those two clocks one after the other.
 
 use std::io::{Write, stdout};
 use std::time::{Duration, Instant};
@@ -13,6 +13,10 @@ use kevin::{Client, Error, ErrorCode, Resolution, Session, SessionSpec, WarmPool
 struct Args {
     #[arg(long, env = "KEVIN_SOCKET")]
     socket: Option<String>,
+    /// Built-in image clock. Omit this to use `--image` and `--wait-browser`.
+    #[arg(long, value_enum)]
+    case: Option<BootCase>,
+    /// Image tag used when `--case` is omitted.
     #[arg(long, default_value = "debian-xfce-chromium:2026.12")]
     image: String,
     /// Number of microVMs to create concurrently.
@@ -31,6 +35,29 @@ struct Args {
     /// Max time to wait for Chromium CDP after the guest agent is up.
     #[arg(long, default_value_t = 90)]
     browser_timeout_secs: u64,
+    /// Wait for Chromium CDP. Set false for a headless coding image.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    wait_browser: bool,
+}
+
+const BROWSER_IMAGE: &str = "debian-xfce-chromium:2026.12";
+const CODING_IMAGE: &str = "debian-coding:2026.12";
+
+/// Which built-in image clock to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum BootCase {
+    /// Desktop image. Ready when Chromium CDP accepts.
+    Browser,
+    /// Headless coding image. Ready when the guest agent answers.
+    Coding,
+    /// Browser clock, then the coding clock.
+    Both,
+}
+
+struct Clock {
+    label: &'static str,
+    image: String,
+    wait_browser: bool,
 }
 
 struct BootSample {
@@ -50,14 +77,63 @@ async fn main() -> kevin::Result<()> {
         None => Client::connect_default().await?,
     };
 
+    let clocks = clocks_for(&args);
     log_line(&format!(
-        "boot_timing: {} sessions → wait for Chromium CDP (image={}, warm_pool={}, browser_timeout={}s)",
-        args.sessions, args.image, args.warm_pool, args.browser_timeout_secs
+        "boot_timing: {} case(s), {} sessions each, warm_pool={}",
+        clocks.len(),
+        args.sessions,
+        args.warm_pool
+    ));
+    for clock in clocks {
+        if let Err(err) = run_clock(&client, &args, &clock).await {
+            let _ = drain_warm_pool(&client, &args, &clock).await;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn clocks_for(args: &Args) -> Vec<Clock> {
+    let browser = Clock {
+        label: "browser",
+        image: BROWSER_IMAGE.to_owned(),
+        wait_browser: true,
+    };
+    let coding = Clock {
+        label: "coding",
+        image: CODING_IMAGE.to_owned(),
+        wait_browser: false,
+    };
+    match args.case {
+        Some(BootCase::Browser) => vec![browser],
+        Some(BootCase::Coding) => vec![coding],
+        Some(BootCase::Both) => vec![browser, coding],
+        None => vec![Clock {
+            label: if args.wait_browser {
+                "browser"
+            } else {
+                "coding"
+            },
+            image: args.image.clone(),
+            wait_browser: args.wait_browser,
+        }],
+    }
+}
+
+async fn run_clock(client: &Client, args: &Args, clock: &Clock) -> kevin::Result<()> {
+    let goal = if clock.wait_browser {
+        "Chromium CDP"
+    } else {
+        "guest agent"
+    };
+    log_line(&format!(
+        "case={} image={} → wait for {goal} (sessions={}, warm_pool={}, browser_timeout={}s)",
+        clock.label, clock.image, args.sessions, args.warm_pool, args.browser_timeout_secs
     ));
 
     if args.warm_pool {
-        if let Err(err) = fill_warm_pool(&client, &args).await {
-            let _ = drain_warm_pool(&client, &args).await;
+        if let Err(err) = fill_warm_pool(client, args, clock).await {
+            let _ = drain_warm_pool(client, args, clock).await;
             return Err(err);
         }
     }
@@ -66,12 +142,13 @@ async fn main() -> kevin::Result<()> {
     let mut handles = Vec::with_capacity(args.sessions as usize);
     for i in 0..args.sessions {
         let client = client.clone();
-        let image = args.image.clone();
+        let image = clock.image.clone();
         let warm_pool = args.warm_pool;
         let vcpus = args.vcpus;
         let memory_mib = args.memory_mib;
         let ttl = Duration::from_secs(args.ttl_secs);
         let browser_timeout = Duration::from_secs(args.browser_timeout_secs);
+        let wait_browser = clock.wait_browser;
         handles.push(tokio::spawn(async move {
             boot_one(
                 i,
@@ -82,6 +159,7 @@ async fn main() -> kevin::Result<()> {
                 memory_mib,
                 ttl,
                 browser_timeout,
+                wait_browser,
             )
             .await
         }));
@@ -91,12 +169,13 @@ async fn main() -> kevin::Result<()> {
     let mut failed = 0_usize;
     let mut finished = 0_usize;
     let total = args.sessions as usize;
+    let label = clock.label;
     for handle in handles {
         match handle.await {
             Ok(Ok(sample)) => {
                 finished += 1;
                 log_line(&format!(
-                    "session[{}] browser_ok agent_ms={} browser_ms={} id={} warm={} ({finished}/{total})",
+                    "[{label}] session[{}] ready agent_ms={} browser_ms={} id={} warm={} ({finished}/{total})",
                     sample.index,
                     sample.agent_ms,
                     sample.browser_ms,
@@ -107,12 +186,14 @@ async fn main() -> kevin::Result<()> {
             }
             Ok(Err((i, err))) => {
                 finished += 1;
-                log_line(&format!("session[{i}] fail ({finished}/{total}): {err}"));
+                log_line(&format!(
+                    "[{label}] session[{i}] fail ({finished}/{total}): {err}"
+                ));
                 failed += 1;
             }
             Err(err) => {
                 finished += 1;
-                log_line(&format!("join error ({finished}/{total}): {err}"));
+                log_line(&format!("[{label}] join error ({finished}/{total}): {err}"));
                 failed += 1;
             }
         }
@@ -126,13 +207,18 @@ async fn main() -> kevin::Result<()> {
     let ready = samples.len();
 
     println!();
-    println!("=== boot timing (start → Chromium CDP ready) ===");
+    println!(
+        "=== boot timing [{label}] {} (start → {goal}) ===",
+        clock.image
+    );
     println!("requested={}", args.sessions);
-    println!("browser_ready={ready}");
+    println!("ready={ready}");
     println!("failed={failed}");
     println!("wall_ms={wall_ms}");
     print_latency_block("agent_ready", &agent_ms);
-    print_latency_block("browser_loaded", &browser_ms);
+    if clock.wait_browser {
+        print_latency_block("browser_loaded", &browser_ms);
+    }
     if let Ok(load) = std::fs::read_to_string("/proc/loadavg") {
         println!("host_loadavg={}", load.trim());
     }
@@ -149,7 +235,7 @@ async fn main() -> kevin::Result<()> {
         let session = sample.session;
         term_handles.push(tokio::spawn(async move {
             if let Err(err) = session.terminate().await {
-                eprintln!("session[{i}] terminate_fail: {err}");
+                eprintln!("[{label}] session[{i}] terminate_fail: {err}");
             }
         }));
     }
@@ -162,8 +248,8 @@ async fn main() -> kevin::Result<()> {
     );
 
     if args.warm_pool {
-        if let Err(err) = drain_warm_pool(&client, &args).await {
-            log_line(&format!("warm pool drain failed: {err}"));
+        if let Err(err) = drain_warm_pool(client, args, clock).await {
+            log_line(&format!("[{label}] warm pool drain failed: {err}"));
         }
     }
 
@@ -171,7 +257,7 @@ async fn main() -> kevin::Result<()> {
         return Err(Error::new(
             ErrorCode::Internal,
             format!(
-                "{failed} of {} sessions failed before browser loaded",
+                "[{label}] {failed} of {} sessions failed before the guest was ready",
                 args.sessions
             ),
             false,
@@ -180,9 +266,9 @@ async fn main() -> kevin::Result<()> {
     Ok(())
 }
 
-fn pool_target(args: &Args, min_size: u32, max_size: u32) -> WarmPoolTarget {
+fn pool_target(args: &Args, clock: &Clock, min_size: u32, max_size: u32) -> WarmPoolTarget {
     WarmPoolTarget {
-        image: args.image.clone(),
+        image: clock.image.clone(),
         min_size,
         max_size,
         vcpus: args.vcpus,
@@ -191,11 +277,11 @@ fn pool_target(args: &Args, min_size: u32, max_size: u32) -> WarmPoolTarget {
     }
 }
 
-async fn fill_warm_pool(client: &Client, args: &Args) -> kevin::Result<()> {
+async fn fill_warm_pool(client: &Client, args: &Args, clock: &Clock) -> kevin::Result<()> {
     let started = Instant::now();
     client
         .warm_pool()
-        .configure(vec![pool_target(args, args.sessions, args.sessions)])
+        .configure(vec![pool_target(args, clock, args.sessions, args.sessions)])
         .await?;
     let deadline = Instant::now() + Duration::from_secs(u64::from(args.sessions) * 30 + 120);
     loop {
@@ -203,17 +289,18 @@ async fn fill_warm_pool(client: &Client, args: &Args) -> kevin::Result<()> {
         let ready = status
             .images
             .iter()
-            .find(|image| image.image == args.image)
+            .find(|image| image.image == clock.image)
             .map(|image| image.ready)
             .unwrap_or(0);
         let warming = status
             .images
             .iter()
-            .find(|image| image.image == args.image)
+            .find(|image| image.image == clock.image)
             .map(|image| image.warming)
             .unwrap_or(0);
         log_line(&format!(
-            "warm pool ready={ready} warming={warming} want={} elapsed_ms={}",
+            "[{}] warm pool ready={ready} warming={warming} want={} elapsed_ms={}",
+            clock.label,
             args.sessions,
             started.elapsed().as_millis()
         ));
@@ -235,19 +322,20 @@ async fn fill_warm_pool(client: &Client, args: &Args) -> kevin::Result<()> {
     // Keep the ready VMs, but do not refill while the burst acquires them.
     client
         .warm_pool()
-        .configure(vec![pool_target(args, 0, args.sessions)])
+        .configure(vec![pool_target(args, clock, 0, args.sessions)])
         .await?;
     log_line(&format!(
-        "warm pool full in {}ms",
+        "[{}] warm pool full in {}ms",
+        clock.label,
         started.elapsed().as_millis()
     ));
     Ok(())
 }
 
-async fn drain_warm_pool(client: &Client, args: &Args) -> kevin::Result<()> {
+async fn drain_warm_pool(client: &Client, args: &Args, clock: &Clock) -> kevin::Result<()> {
     client
         .warm_pool()
-        .configure(vec![pool_target(args, 0, 0)])
+        .configure(vec![pool_target(args, clock, 0, 0)])
         .await?;
     Ok(())
 }
@@ -262,17 +350,22 @@ async fn boot_one(
     memory_mib: u32,
     ttl: Duration,
     browser_timeout: Duration,
+    wait_browser: bool,
 ) -> Result<BootSample, (u32, kevin::Error)> {
     let started = Instant::now();
     log_line(&format!(
         "session[{index}] create_start image={image} warm_pool={warm_pool}"
     ));
 
+    let spec = if wait_browser {
+        SessionSpec::desktop(image)
+    } else {
+        SessionSpec::coding(image)
+    };
     let session = client
         .sessions()
         .create(
-            SessionSpec::desktop(image)
-                .vcpus(vcpus)
+            spec.vcpus(vcpus)
                 .memory_mib(memory_mib)
                 .resolution(Resolution::WXGA)
                 .warm_pool(warm_pool)
@@ -293,6 +386,15 @@ async fn boot_one(
         session.id(),
         session.from_warm_pool()
     ));
+
+    if !wait_browser {
+        return Ok(BootSample {
+            index,
+            agent_ms,
+            browser_ms: agent_ms,
+            session,
+        });
+    }
 
     // Heartbeat via Ping while waiting for CDP.
     log_line(&format!(

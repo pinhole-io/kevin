@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use kevin_image::ImageVariant;
 use kevin_proto::v1::{WarmPoolImageStatus, WarmPoolStatus};
 use kevin_proto::{ImageTag, Resolution, VmId};
 use kevin_vmm::{RestoreSpec, SnapshotFiles, VmHandle, VmSpec, Vmm, generate_guest_mac};
@@ -45,6 +46,8 @@ pub struct PoolTargetConfig {
     pub blank_profile_path: PathBuf,
     /// Optional golden snapshot for fast sub-second restore (`IM-3`).
     pub golden_snapshot: Option<SnapshotFiles>,
+    /// Workload that selects the ready check.
+    pub variant: ImageVariant,
 }
 
 /// Ready pre-warmed microVM waiting to be claimed by a `CreateSession` request.
@@ -74,8 +77,14 @@ struct PoolInner {
 /// Decides when a booted pool VM is safe to hand to `CreateSession`.
 #[async_trait]
 pub trait PoolReadyCheck: Send + Sync {
-    /// Returns when the guest agent and Chromium CDP are both up.
-    async fn wait_browser(&self, vsock: &std::path::Path) -> Result<(), String>;
+    /// Returns when the guest matches `variant`.
+    ///
+    /// A browser image waits for Chromium CDP. A coding image waits for Ping.
+    async fn wait_ready(
+        &self,
+        vsock: &std::path::Path,
+        variant: ImageVariant,
+    ) -> Result<(), String>;
 }
 
 /// Ready check that returns immediately. Used by tests with [`FakeVmm`].
@@ -84,22 +93,36 @@ pub struct NoopReadyCheck;
 
 #[async_trait]
 impl PoolReadyCheck for NoopReadyCheck {
-    async fn wait_browser(&self, _vsock: &std::path::Path) -> Result<(), String> {
+    async fn wait_ready(
+        &self,
+        _vsock: &std::path::Path,
+        _variant: ImageVariant,
+    ) -> Result<(), String> {
         Ok(())
     }
 }
 
-/// Polls the guest until `Ping` reports `browser_ready`.
+/// Polls the guest until the image variant is ready.
 #[derive(Debug, Default)]
 pub struct VsockReadyCheck;
 
 #[async_trait]
 impl PoolReadyCheck for VsockReadyCheck {
-    async fn wait_browser(&self, vsock: &std::path::Path) -> Result<(), String> {
-        VsockRpcClient::new(vsock)
-            .wait_until_browser_ready(Duration::from_secs(90))
-            .await
-            .map_err(|err| err.to_string())
+    async fn wait_ready(
+        &self,
+        vsock: &std::path::Path,
+        variant: ImageVariant,
+    ) -> Result<(), String> {
+        let client = VsockRpcClient::new(vsock);
+        let ready = match variant {
+            ImageVariant::Browser => {
+                client
+                    .wait_until_browser_ready(Duration::from_secs(90))
+                    .await
+            }
+            ImageVariant::Coding => client.wait_until_ready(Duration::from_secs(90)).await,
+        };
+        ready.map_err(|err| err.to_string())
     }
 }
 
@@ -349,7 +372,11 @@ impl WarmPool {
             }
         };
 
-        if let Err(err) = self.ready_check.wait_browser(&handle.vsock_socket).await {
+        if let Err(err) = self
+            .ready_check
+            .wait_ready(&handle.vsock_socket, cfg.variant)
+            .await
+        {
             let _ = self.vmm.destroy(&handle).await;
             netns.destroy().await;
             return Err(err);
@@ -438,6 +465,7 @@ mod tests {
             overlay_template_path: tmp.path().join("overlay.ext4"),
             blank_profile_path: tmp.path().join("profile.ext4"),
             golden_snapshot: None,
+            variant: ImageVariant::Browser,
         }])
         .await;
 

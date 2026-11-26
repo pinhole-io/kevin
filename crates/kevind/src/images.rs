@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use kevin_image::ImageManifest;
+use kevin_image::{ImageManifest, ImageVariant};
 use kevin_proto::ImageTag;
 use kevin_vmm::SnapshotFiles;
 use thiserror::Error;
@@ -102,6 +102,7 @@ impl ImageCatalog {
             blank_profile_path: m.blank_profile_path,
             kernel_version: m.kernel_version,
             golden_snapshot: m.golden_snapshot,
+            variant: m.variant,
         })
     }
 }
@@ -121,6 +122,8 @@ pub struct ImageBootPaths {
     pub kernel_version: String,
     /// Optional golden snapshot.
     pub golden_snapshot: Option<SnapshotFiles>,
+    /// Workload that decides when a booted VM is ready.
+    pub variant: ImageVariant,
 }
 
 /// Ensures `path` exists for FakeVmm tests by creating empty placeholder files.

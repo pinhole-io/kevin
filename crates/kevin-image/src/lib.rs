@@ -57,11 +57,27 @@ impl ImageError {
     }
 }
 
-/// On-disk metadata describing a built versioned Kevin desktop image.
+/// Guest workload baked into a rootfs.
+///
+/// Missing values in older manifests deserialize as [`ImageVariant::Browser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageVariant {
+    /// Xvnc, Xfce, and Chromium. Ready when CDP accepts connections.
+    #[default]
+    Browser,
+    /// Headless toolchain. Ready when the guest agent answers Ping.
+    Coding,
+}
+
+/// On-disk metadata describing a built versioned Kevin image.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageManifest {
     /// Versioned image tag (for example `debian-xfce-chromium:2026.12`).
     pub tag: ImageTag,
+    /// Workload this rootfs boots. Older manifests omit the field and stay browsers.
+    #[serde(default)]
+    pub variant: ImageVariant,
     /// Pinned Linux kernel label recorded on sessions (`IM-2`).
     pub kernel_version: String,
     /// SHA-256 hex digest of `vmlinux`.
@@ -110,6 +126,8 @@ pub struct BuildImageOptions {
     pub dockerfile: PathBuf,
     /// Versioned image tag (`debian-xfce-chromium:2026.12`).
     pub tag: ImageTag,
+    /// Workload written into `manifest.json`.
+    pub variant: ImageVariant,
     /// Path to the compiled static `x86_64-unknown-linux-musl` `kevin-agent` binary.
     pub agent_binary: PathBuf,
     /// Root output directory where `<safe_tag>/` will be written.
@@ -257,6 +275,7 @@ pub async fn build_image(opts: &BuildImageOptions) -> Result<ImageManifest, Imag
 
     let manifest = ImageManifest {
         tag: opts.tag.clone(),
+        variant: opts.variant,
         kernel_version: opts.kernel_version.clone(),
         kernel_sha256,
         rootfs_sha256,
@@ -349,7 +368,10 @@ pub async fn fetch_pinned_kernel(
     Ok(())
 }
 
-/// Captures a golden full snapshot of a booted desktop VM (`IM-3`) and updates `manifest.json`.
+/// Captures a golden full snapshot of a booted VM (`IM-3`) and updates `manifest.json`.
+///
+/// When `wait_until_ready` is set, a browser image waits for Chromium CDP and a coding
+/// image waits until the guest agent answers Ping.
 pub async fn capture_golden_snapshot(
     vmm: &dyn Vmm,
     manifest: &mut ImageManifest,
@@ -358,7 +380,7 @@ pub async fn capture_golden_snapshot(
     memory_mib: u32,
     resolution: Resolution,
     settle_wait: Duration,
-    wait_for_cdp: bool,
+    wait_until_ready: bool,
 ) -> Result<SnapshotFiles, ImageError> {
     let vm_id = VmId::generate();
     let spec = VmSpec {
@@ -380,14 +402,20 @@ pub async fn capture_golden_snapshot(
     };
 
     let handle = vmm.boot(&spec).await?;
-    if wait_for_cdp {
-        if let Err(err) = kevin_vmm::VsockRpcClient::new(&handle.vsock_socket)
-            .wait_until_browser_ready(settle_wait)
-            .await
-        {
+    if wait_until_ready {
+        let client = kevin_vmm::VsockRpcClient::new(&handle.vsock_socket);
+        let ready = match manifest.variant {
+            ImageVariant::Browser => client.wait_until_browser_ready(settle_wait).await,
+            ImageVariant::Coding => client.wait_until_ready(settle_wait).await,
+        };
+        if let Err(err) = ready {
             let _ = vmm.destroy(&handle).await;
+            let what = match manifest.variant {
+                ImageVariant::Browser => "Chromium CDP",
+                ImageVariant::Coding => "guest agent",
+            };
             return Err(ImageError::InvalidConfig(format!(
-                "Chromium CDP was not ready before snapshot: {err}"
+                "{what} was not ready before snapshot: {err}"
             )));
         }
     }
@@ -482,6 +510,7 @@ mod tests {
         let manifest_path = tmp.path().join("manifest.json");
         let mut manifest = ImageManifest {
             tag: ImageTag::parse("debian-xfce-chromium:2026.12").expect("tag"),
+            variant: ImageVariant::Browser,
             kernel_version: DEFAULT_KERNEL_VERSION.to_owned(),
             kernel_sha256: "abc".to_owned(),
             rootfs_sha256: "def".to_owned(),
@@ -511,5 +540,23 @@ mod tests {
 
         let reloaded = ImageManifest::load(&manifest_path).await.expect("reload");
         assert!(reloaded.golden_snapshot.is_some());
+        assert_eq!(reloaded.variant, ImageVariant::Browser);
+    }
+
+    #[test]
+    fn manifest_without_variant_stays_a_browser() {
+        let raw = r#"{
+            "tag": "debian-xfce-chromium:2026.12",
+            "kernel_version": "6.1.102",
+            "kernel_sha256": "abc",
+            "rootfs_sha256": "def",
+            "rootfs_path": "rootfs.ext4",
+            "kernel_path": "vmlinux",
+            "overlay_template_path": "overlay.ext4",
+            "blank_profile_path": "profile.ext4",
+            "golden_snapshot": null
+        }"#;
+        let manifest: ImageManifest = serde_json::from_str(raw).expect("parse");
+        assert_eq!(manifest.variant, ImageVariant::Browser);
     }
 }

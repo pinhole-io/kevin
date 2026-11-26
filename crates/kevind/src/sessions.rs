@@ -25,7 +25,7 @@ use tracing::{info, warn};
 
 use crate::artifacts::{ArtifactStore, LocalArtifactStore, VideoRecorder};
 use crate::gateway::{GatewayState, IssuedViewToken, ViewTokenStore};
-use crate::images::ImageCatalog;
+use crate::images::{ImageCatalog, ImageCatalogError};
 use crate::network::{
     HOST_TAP_IP, ProxyForwarderHandle, TRANSPARENT_TCP_PORT, UpstreamProxy, VmNetns,
     bind_listener_in_netns, spawn_transparent_forwarder,
@@ -334,11 +334,7 @@ impl SessionManager {
 
         let image =
             ImageTag::parse(req.image).map_err(|e| SessionError::InvalidArgument(e.to_string()))?;
-        let paths = self
-            .images
-            .boot_paths(&image)
-            .await
-            .map_err(|_| SessionError::ImageNotFound(image.as_str().to_owned()))?;
+        let paths = self.boot_paths_reload_once(&image).await?;
 
         let resolution = req
             .resolution
@@ -372,6 +368,18 @@ impl SessionManager {
                     .map_err(|e| SessionError::InvalidArgument(e.to_string()))?,
             )
         };
+        if paths.variant == kevin_image::ImageVariant::Coding {
+            if profile_id.is_some() {
+                return Err(SessionError::InvalidArgument(
+                    "coding image does not accept a browser profile".to_owned(),
+                ));
+            }
+            if recording.video_mp4 {
+                return Err(SessionError::InvalidArgument(
+                    "coding image does not accept video recording".to_owned(),
+                ));
+            }
+        }
 
         let session_id = SessionId::generate();
         let profile_image_path = if let Some(pid) = &profile_id {
@@ -1552,9 +1560,36 @@ impl SessionManager {
                 overlay_template_path: paths.overlay_template_path,
                 blank_profile_path: paths.blank_profile_path,
                 golden_snapshot: paths.golden_snapshot,
+                variant: paths.variant,
             });
         }
         Ok(self.pool.configure(cfgs).await)
+    }
+
+    /// Loads boot paths, and reloads the catalog once when the tag is missing.
+    ///
+    /// A daemon started before `kevin-image build` then sees the new manifest
+    /// without a restart.
+    async fn boot_paths_reload_once(
+        &self,
+        image: &ImageTag,
+    ) -> Result<crate::images::ImageBootPaths, SessionError> {
+        match self.images.boot_paths(image).await {
+            Ok(paths) => Ok(paths),
+            Err(ImageCatalogError::NotFound(_)) => {
+                if let Err(err) = self.images.reload().await {
+                    warn!(%image, "image catalog reload after miss failed: {err}");
+                }
+                self.images
+                    .boot_paths(image)
+                    .await
+                    .map_err(|_| SessionError::ImageNotFound(image.as_str().to_owned()))
+            }
+            Err(err) => Err(SessionError::ImageNotFound(format!(
+                "{} ({err})",
+                image.as_str()
+            ))),
+        }
     }
 }
 

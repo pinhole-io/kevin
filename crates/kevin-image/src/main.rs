@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use kevin_image::{
-    BuildImageOptions, DEFAULT_KERNEL_VERSION, ImageManifest, build_image, capture_golden_snapshot,
-    fetch_pinned_kernel,
+    BuildImageOptions, DEFAULT_KERNEL_VERSION, ImageManifest, ImageVariant, build_image,
+    capture_golden_snapshot, fetch_pinned_kernel,
 };
 use kevin_proto::{ImageTag, Resolution};
 use kevin_vmm::{FirecrackerVmm, JailerConfig};
@@ -29,12 +29,17 @@ enum Commands {
         dockerfile: PathBuf,
         #[arg(long)]
         tag: String,
+        /// Workload baked into the image. `browser` waits for CDP. `coding` waits for the agent.
+        #[arg(long, value_enum, default_value_t = CliImageVariant::Browser)]
+        variant: CliImageVariant,
         #[arg(long)]
         agent_bin: PathBuf,
         #[arg(long, default_value = "/var/lib/kevin/images")]
         output_dir: PathBuf,
         #[arg(long, default_value_t = 4096)]
         rootfs_size_mib: u64,
+        #[arg(long, default_value_t = 2048)]
+        overlay_size_mib: u64,
         #[arg(long, default_value = DEFAULT_KERNEL_VERSION)]
         kernel_version: String,
         #[arg(long)]
@@ -86,9 +91,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Build {
             dockerfile,
             tag,
+            variant,
             agent_bin,
             output_dir,
             rootfs_size_mib,
+            overlay_size_mib,
             kernel_version,
             existing_kernel,
         } => {
@@ -96,10 +103,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let manifest = build_image(&BuildImageOptions {
                 dockerfile,
                 tag,
+                variant: variant.into(),
                 agent_binary: agent_bin,
                 output_dir,
                 rootfs_size_mib,
-                overlay_size_mib: 2048,
+                overlay_size_mib,
                 profile_size_mib: 512,
                 kernel_version,
                 existing_kernel,
@@ -155,6 +163,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// CLI spelling of [`ImageVariant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum CliImageVariant {
+    Browser,
+    Coding,
+}
+
+impl From<CliImageVariant> for ImageVariant {
+    fn from(value: CliImageVariant) -> Self {
+        match value {
+            CliImageVariant::Browser => ImageVariant::Browser,
+            CliImageVariant::Coding => ImageVariant::Coding,
+        }
+    }
 }
 
 fn which_bin(name: &str) -> PathBuf {

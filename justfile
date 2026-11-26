@@ -57,13 +57,57 @@ test-kvm:
 spike sessions="10":
     KEVIN_SPIKE_SESSIONS="{{sessions}}" KEVIN_SOCKET="{{socket}}" ./scripts/rendering-spike.sh
 
-# Concurrently create N sessions and print create / wall timing.
-boot-timing sessions="50" warm_pool="true":
+# Build the headless coding rootfs (git, Python, Node, Go, Rust).
+# Reuses the desktop kernel when that image is already on disk.
+build-coding-image tag="debian-coding:2026.12": build-agent
+    #!/usr/bin/env bash
+    set -euo pipefail
+    data="{{data_dir}}"
+    mkdir -p "${data}/images"
+    browser_kernel="${data}/images/debian-xfce-chromium__2026.12/vmlinux"
+    args=(
+        cargo run --release -p kevin-image -- build
+        --dockerfile images/debian-coding/Dockerfile
+        --tag "{{tag}}"
+        --variant coding
+        --agent-bin "target/{{musl_target}}/release/kevin-agent"
+        --output-dir "${data}/images"
+        --rootfs-size-mib 6144
+        --overlay-size-mib 16384
+    )
+    if [[ -f "${browser_kernel}" ]]; then
+        args+=(--existing-kernel "${browser_kernel}")
+    fi
+    "${args[@]}"
+
+# Capture a golden snapshot next to an image that is already built.
+golden-snapshot tag=image_tag:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    data="{{data_dir}}"
+    tag="{{tag}}"
+    safe="${tag//:/__}"
+    cargo run --release -p kevin-image -- golden-snapshot \
+        --manifest "${data}/images/${safe}/manifest.json"
+
+# Time the browser clock, the coding clock, or both one after the other.
+# The first argument is the case: browser, coding, or both.
+# `just boot-timing both` and `just boot-timing case=both` select the same clock.
+boot-timing case="both" sessions="50" warm_pool="true":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # just 1.58 passes `name=value` as a positional string. Drop that prefix.
+    case_name="{{case}}"
+    sessions="{{sessions}}"
+    warm="{{warm_pool}}"
+    case_name="${case_name#case=}"
+    sessions="${sessions#sessions=}"
+    warm="${warm#warm_pool=}"
     cargo run --release -p kevin --example boot_timing -- \
         --socket "{{socket}}" \
-        --image "{{image_tag}}" \
-        --sessions "{{sessions}}" \
-        --warm-pool "{{warm_pool}}"
+        --case "${case_name}" \
+        --sessions "${sessions}" \
+        --warm-pool "${warm}"
 
 # Run the 50-session soak harness against a running kevind instance.
 soak sessions="50" duration="86400":

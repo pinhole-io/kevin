@@ -42,6 +42,7 @@ async fn fake_vmm_warm_pool_acquire_is_subsecond() {
         overlay_template_path: tmp.path().join("overlay.ext4"),
         blank_profile_path: tmp.path().join("profile.ext4"),
         golden_snapshot: None,
+        variant: kevin_image::ImageVariant::Browser,
     }])
     .await;
     assert_eq!(pool.refill_once().await, 1);
