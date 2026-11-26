@@ -274,9 +274,9 @@ impl Vmm for FirecrackerVmm {
         )
         .await?;
 
-        // Golden capture records relative drive names. Restore sets the process
+        // Bare mode records relative drive names. Restore sets the process
         // working directory to the new VM root, so those names open the new files.
-        let relative_drives = self.bare && spec.for_golden_snapshot;
+        let relative_drives = self.bare;
         let drive_path = |name: &str| -> String {
             if relative_drives {
                 name.to_owned()
@@ -377,9 +377,7 @@ impl Vmm for FirecrackerVmm {
             pid,
             chroot_root: layout.root_dir,
             api_socket: layout.api_socket,
-            snapshotted_vsock_path: spec
-                .for_golden_snapshot
-                .then(|| layout.vsock_socket.clone()),
+            snapshotted_vsock_path: self.bare.then(|| layout.vsock_socket.clone()),
             vsock_socket: layout.vsock_socket,
             state: VmState::Running,
         })
@@ -517,6 +515,7 @@ impl Vmm for FirecrackerVmm {
             overlay_path: overlay_dst,
             snapshot_type: kind,
             vsock_uds_path: handle.snapshotted_vsock_path.clone(),
+            has_profile_drive: handle.chroot_root.join(CHROOT_PROFILE_NAME).is_file(),
         })
     }
 

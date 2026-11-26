@@ -104,6 +104,11 @@ pub struct SnapshotFiles {
     /// Firecracker's `vsock_override`.
     #[serde(default)]
     pub vsock_uds_path: Option<PathBuf>,
+    /// Whether the snapshotted VM had a `/dev/vdc` profile disk.
+    ///
+    /// Older snapshots omit the field. Those images have no profile drive.
+    #[serde(default)]
+    pub has_profile_drive: bool,
 }
 
 /// Specification for restoring or forking a VM from [`SnapshotFiles`].

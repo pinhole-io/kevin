@@ -131,6 +131,7 @@ impl Vmm for FakeVmm {
             overlay_path,
             snapshot_type: kind,
             vsock_uds_path: handle.snapshotted_vsock_path.clone(),
+            has_profile_drive: false,
         })
     }
 

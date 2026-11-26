@@ -1,1 +1,28 @@
+[package]
+name = "kevin-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Desktop ext4 rootfs builder, pinned kernel fetcher, and golden snapshot creator for Kevin"
 
+[lints]
+workspace = true
+
+[[bin]]
+name = "kevin-image"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+kevin-proto.workspace = true
+kevin-vmm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

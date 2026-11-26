@@ -92,10 +92,12 @@ impl SessionError {
                 tonic::Status::not_found(msg)
             }
             Self::InvalidArgument(msg) => tonic::Status::invalid_argument(msg),
-            Self::HumanInControl(msg) => tonic::Status::failed_precondition(msg),
+            Self::HumanInControl(msg) => tonic::Status::failed_precondition(format!(
+                "human holds interactive control of session '{msg}'"
+            )),
             Self::Capacity(msg) => tonic::Status::resource_exhausted(msg),
             Self::Profile(ProfileError::AlreadyLeased { .. }) => {
-                tonic::Status::aborted(self.to_string())
+                tonic::Status::already_exists(self.to_string())
             }
             Self::Profile(ProfileError::NotFound(msg)) => tonic::Status::not_found(msg),
             other => tonic::Status::internal(other.to_string()),
@@ -690,6 +692,14 @@ impl SessionManager {
         if let Some(pid) = &session.profile_id {
             let sid = SessionId::parse(session_id)
                 .map_err(|e| SessionError::InvalidArgument(e.to_string()))?;
+            let disk = session
+                .handle
+                .chroot_root
+                .join(kevin_vmm::CHROOT_PROFILE_NAME);
+            let _ = self.vmm.pause(&session.handle).await;
+            if let Err(err) = self.profiles.capture_guest_disk(pid, &sid, &disk).await {
+                warn!(error = %err, "failed to capture the guest profile disk");
+            }
             let _ = self.profiles.release_lease(pid, &sid).await;
             let _ = self.store.clear_profile_lease(pid);
         }
@@ -1221,6 +1231,9 @@ impl SessionManager {
         diff: bool,
         label: &str,
     ) -> Result<SnapshotId, SessionError> {
+        if diff {
+            tracing::debug!("diff snapshots are not loadable alone; writing a full snapshot");
+        }
         let (handle, image, kernel, vcpus, memory_mib, width, height) = {
             let live = self.live.lock().await;
             let session = live
@@ -1252,11 +1265,7 @@ impl SessionManager {
         tokio::fs::create_dir_all(&target)
             .await
             .map_err(|e| SessionError::InvalidArgument(e.to_string()))?;
-        let kind = if diff {
-            SnapshotType::Diff
-        } else {
-            SnapshotType::Full
-        };
+        let kind = SnapshotType::Full;
         let files = self.vmm.snapshot(&handle, &target, kind).await?;
         let source = SessionId::parse(session_id)
             .map_err(|e| SessionError::InvalidArgument(e.to_string()))?;
@@ -1356,6 +1365,11 @@ impl SessionManager {
             .map_err(|_| SessionError::ImageNotFound(image.as_str().to_owned()))?;
         let upstream = proxy.as_ref().map(UpstreamProxy::from_proto).transpose()?;
         let recording = recording.unwrap_or_default();
+        if paths.variant == kevin_image::ImageVariant::Coding && recording.video_mp4 {
+            return Err(SessionError::InvalidArgument(
+                "coding image does not accept video recording".to_owned(),
+            ));
+        }
         let ttl_secs = if ttl_secs == 0 { 30 * 60 } else { ttl_secs };
         let mut out = Vec::with_capacity(count as usize);
 
@@ -1379,7 +1393,9 @@ impl SessionManager {
                     vm_id: vm_id.clone(),
                     snapshot: files.clone(),
                     rootfs_path: paths.rootfs_path.clone(),
-                    profile_image_path: Some(paths.blank_profile_path.clone()),
+                    profile_image_path: files
+                        .has_profile_drive
+                        .then(|| paths.blank_profile_path.clone()),
                     netns_path: netns.real.then(|| netns.path.clone()),
                     jailer_uid: self.jailer_uid,
                     jailer_gid: self.jailer_gid,

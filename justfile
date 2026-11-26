@@ -109,6 +109,24 @@ boot-timing case="both" sessions="50" warm_pool="true":
         --sessions "${sessions}" \
         --warm-pool "${warm}"
 
+# Spin up a coding VM, run Python, Node, and Rust, then terminate the VM.
+# Extra arguments are passed to the example (`--project-dir`, `--output-dir`, `--prefill-pool`).
+code-pipeline:
+    KEVIN_SOCKET="{{socket}}" ./scripts/code-pipeline.sh
+
+# Run the feature showcase against a running kevind.
+# The first argument is the suite: all, browser, live-view, profiles,
+# coding-pipeline, coding-fork, lifecycle, or warm-pool.
+# `just showcase coding-fork` and `just showcase only=coding-fork` select the same suite.
+showcase only="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    only="{{only}}"
+    only="${only#only=}"
+    cargo run --release -p kevin --example showcase -- \
+        --socket "{{socket}}" \
+        --only "${only}"
+
 # Run the 50-session soak harness against a running kevind instance.
 soak sessions="50" duration="86400":
     cargo run --release -p kevin --example soak_harness -- \

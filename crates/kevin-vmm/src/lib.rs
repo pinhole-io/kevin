@@ -19,8 +19,8 @@ pub use fake::FakeVmm;
 pub use firecracker::FirecrackerVmm;
 pub use jailer::{JailerConfig, resolve_parent_cgroup};
 pub use types::{
-    RestoreSpec, SnapshotFiles, SnapshotType, UNIFORM_TAP_NAME, VmHandle, VmSpec, VmState,
-    generate_guest_mac,
+    CHROOT_PROFILE_NAME, RestoreSpec, SnapshotFiles, SnapshotType, UNIFORM_TAP_NAME, VmHandle,
+    VmSpec, VmState, generate_guest_mac,
 };
 pub use vsock_client::VsockRpcClient;
 

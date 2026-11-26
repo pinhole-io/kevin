@@ -1,5 +1,6 @@
 //! Session handle and control surfaces (computer-use, CDP browser, shell/files, live view, events).
 
+use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -299,8 +300,10 @@ impl Session {
     }
 
     /// Snapshots the running session (memory, device state, and overlay disk) and returns its [`SnapshotId`].
+    ///
+    /// The snapshot is a standalone full memory image. A diff snapshot cannot be loaded on its own.
     pub async fn snapshot(&self) -> Result<SnapshotId> {
-        let mut handle = self.snapshot_with_progress(true, "").await?;
+        let mut handle = self.snapshot_with_progress(false, "").await?;
         handle.finish_snapshot().await
     }
 
@@ -363,6 +366,23 @@ impl Session {
             })
             .await?;
         Ok(())
+    }
+
+    /// Runs `f` against this session, then terminates the VM.
+    ///
+    /// Termination runs after `f` returns `Ok` or `Err`. When both the work and
+    /// the terminate call fail, the work error is returned.
+    pub async fn run_and_terminate<F, Fut, T>(self, f: F) -> Result<T>
+    where
+        F: FnOnce(Session) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let result = f(self.clone()).await;
+        match (result, self.terminate().await) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(work), _) => Err(work),
+            (Ok(_), Err(term)) => Err(term),
+        }
     }
 }
 
@@ -435,6 +455,28 @@ impl ExecOutput {
     #[must_use]
     pub fn stderr_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    /// Returns this output when the guest command finished with exit code 0.
+    ///
+    /// A timeout or a non-zero exit becomes [`ErrorCode::Internal`]. The message
+    /// includes `label` and the captured stderr.
+    pub fn ensure_success(self, label: &str) -> Result<Self> {
+        if self.timed_out {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                format!("{label} timed out: {}", self.stderr_lossy()),
+                true,
+            ));
+        }
+        if self.exit_code != 0 {
+            return Err(Error::new(
+                ErrorCode::Internal,
+                format!("{label} exited {}: {}", self.exit_code, self.stderr_lossy()),
+                false,
+            ));
+        }
+        Ok(self)
     }
 }
 
