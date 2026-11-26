@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -63,19 +64,20 @@ pub async fn connect_vsock(socket_path: &Path, guest_port: u32) -> Result<UnixSt
 }
 
 /// Host client for sending framed Protobuf RPCs to `kevin-agent` over vsock port `5000`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VsockRpcClient {
-    socket_path: PathBuf,
-    next_id: AtomicU64,
+    socket_path: Arc<Path>,
+    next_id: Arc<AtomicU64>,
 }
 
 impl VsockRpcClient {
     /// Creates an RPC client bound to one VM's `vsock.sock`.
     #[must_use]
     pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        let pb: PathBuf = socket_path.into();
         Self {
-            socket_path: socket_path.into(),
-            next_id: AtomicU64::new(1),
+            socket_path: Arc::from(pb),
+            next_id: Arc::new(AtomicU64::new(1)),
         }
     }
 

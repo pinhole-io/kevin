@@ -68,6 +68,22 @@ pub enum ImageVariant {
     Browser,
     /// Headless toolchain. Ready when the guest agent answers Ping.
     Coding,
+    /// Full workstation combining Xvnc/Xfce/Chromium with developer toolchains.
+    Workstation,
+}
+
+impl ImageVariant {
+    /// Returns `true` when this image starts an Xvnc/Xfce desktop and Chromium (`Browser` or `Workstation`).
+    #[must_use]
+    pub const fn has_desktop(self) -> bool {
+        matches!(self, Self::Browser | Self::Workstation)
+    }
+
+    /// Returns `true` when this image includes coding toolchains (`Coding` or `Workstation`).
+    #[must_use]
+    pub const fn has_toolchains(self) -> bool {
+        matches!(self, Self::Coding | Self::Workstation)
+    }
 }
 
 /// On-disk metadata describing a built versioned Kevin image.
@@ -368,19 +384,30 @@ pub async fn fetch_pinned_kernel(
     Ok(())
 }
 
+/// Sizing and readiness options for [`capture_golden_snapshot`].
+#[derive(Debug, Clone, Copy)]
+pub struct GoldenSnapshotOptions {
+    /// vCPU count to configure on the golden snapshot VM.
+    pub vcpus: u32,
+    /// Guest RAM in MiB to configure on the golden snapshot VM.
+    pub memory_mib: u32,
+    /// Display geometry passed to guest init.
+    pub resolution: Resolution,
+    /// Maximum settle wait for guest readiness before snapshotting.
+    pub settle_wait: Duration,
+    /// Whether to poll the guest over vsock before capturing the snapshot.
+    pub wait_until_ready: bool,
+}
+
 /// Captures a golden full snapshot of a booted VM (`IM-3`) and updates `manifest.json`.
 ///
-/// When `wait_until_ready` is set, a browser image waits for Chromium CDP and a coding
-/// image waits until the guest agent answers Ping.
+/// When `opts.wait_until_ready` is set, desktop images (`Browser`, `Workstation`) wait for
+/// Chromium CDP and headless `Coding` images wait until the guest agent answers Ping.
 pub async fn capture_golden_snapshot(
     vmm: &dyn Vmm,
     manifest: &mut ImageManifest,
     manifest_path: &Path,
-    vcpus: u32,
-    memory_mib: u32,
-    resolution: Resolution,
-    settle_wait: Duration,
-    wait_until_ready: bool,
+    opts: &GoldenSnapshotOptions,
 ) -> Result<SnapshotFiles, ImageError> {
     let vm_id = VmId::generate();
     let spec = VmSpec {
@@ -388,11 +415,13 @@ pub async fn capture_golden_snapshot(
         kernel_path: manifest.kernel_path.clone(),
         rootfs_path: manifest.rootfs_path.clone(),
         overlay_template_path: manifest.overlay_template_path.clone(),
-        profile_image_path: (manifest.variant == ImageVariant::Browser)
+        profile_image_path: manifest
+            .variant
+            .has_desktop()
             .then(|| manifest.blank_profile_path.clone()),
-        vcpus,
-        memory_mib,
-        resolution,
+        vcpus: opts.vcpus,
+        memory_mib: opts.memory_mib,
+        resolution: opts.resolution,
         guest_mac: generate_guest_mac(&[0x10, 0x00, 0x00, 0x02]),
         netns_path: None,
         guest_cid: 3,
@@ -403,17 +432,19 @@ pub async fn capture_golden_snapshot(
     };
 
     let handle = vmm.boot(&spec).await?;
-    if wait_until_ready {
+    if opts.wait_until_ready {
         let client = kevin_vmm::VsockRpcClient::new(&handle.vsock_socket);
-        let ready = match manifest.variant {
-            ImageVariant::Browser => client.wait_until_browser_ready(settle_wait).await,
-            ImageVariant::Coding => client.wait_until_ready(settle_wait).await,
+        let ready = if manifest.variant.has_desktop() {
+            client.wait_until_browser_ready(opts.settle_wait).await
+        } else {
+            client.wait_until_ready(opts.settle_wait).await
         };
         if let Err(err) = ready {
             let _ = vmm.destroy(&handle).await;
-            let what = match manifest.variant {
-                ImageVariant::Browser => "Chromium CDP",
-                ImageVariant::Coding => "guest agent",
+            let what = if manifest.variant.has_desktop() {
+                "Chromium CDP"
+            } else {
+                "guest agent"
             };
             return Err(ImageError::InvalidConfig(format!(
                 "{what} was not ready before snapshot: {err}"
@@ -528,11 +559,13 @@ mod tests {
             &vmm,
             &mut manifest,
             &manifest_path,
-            2,
-            2048,
-            Resolution::WXGA,
-            Duration::from_millis(1),
-            false,
+            &GoldenSnapshotOptions {
+                vcpus: 2,
+                memory_mib: 2048,
+                resolution: Resolution::WXGA,
+                settle_wait: Duration::from_millis(1),
+                wait_until_ready: false,
+            },
         )
         .await
         .expect("capture golden");
@@ -560,5 +593,56 @@ mod tests {
         }"#;
         let manifest: ImageManifest = serde_json::from_str(raw).expect("parse");
         assert_eq!(manifest.variant, ImageVariant::Browser);
+    }
+
+    #[tokio::test]
+    async fn workstation_variant_capabilities_and_golden_snapshot_profile_drive() {
+        assert!(ImageVariant::Browser.has_desktop());
+        assert!(!ImageVariant::Browser.has_toolchains());
+        assert!(!ImageVariant::Coding.has_desktop());
+        assert!(ImageVariant::Coding.has_toolchains());
+        assert!(ImageVariant::Workstation.has_desktop());
+        assert!(ImageVariant::Workstation.has_toolchains());
+
+        let json = serde_json::to_string(&ImageVariant::Workstation).expect("serialize");
+        assert_eq!(json, "\"workstation\"");
+        let parsed: ImageVariant = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, ImageVariant::Workstation);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manifest_path = tmp.path().join("manifest.json");
+        let mut manifest = ImageManifest {
+            tag: ImageTag::parse("debian-workstation:2026.12").expect("tag"),
+            variant: ImageVariant::Workstation,
+            kernel_version: DEFAULT_KERNEL_VERSION.to_owned(),
+            kernel_sha256: "abc".to_owned(),
+            rootfs_sha256: "def".to_owned(),
+            rootfs_path: tmp.path().join("rootfs.ext4"),
+            kernel_path: tmp.path().join("vmlinux"),
+            overlay_template_path: tmp.path().join("overlay.ext4"),
+            blank_profile_path: tmp.path().join("profile.ext4"),
+            golden_snapshot: None,
+        };
+        manifest.save(&manifest_path).await.expect("save");
+
+        let vmm = FakeVmm::new(tmp.path().join("vms"));
+        let snap = capture_golden_snapshot(
+            &vmm,
+            &mut manifest,
+            &manifest_path,
+            &GoldenSnapshotOptions {
+                vcpus: 4,
+                memory_mib: 4096,
+                resolution: Resolution::WXGA,
+                settle_wait: Duration::from_millis(1),
+                wait_until_ready: false,
+            },
+        )
+        .await
+        .expect("capture workstation golden");
+        assert!(
+            snap.has_profile_drive,
+            "workstation golden snapshot must attach blank profile drive"
+        );
     }
 }

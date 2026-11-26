@@ -131,11 +131,11 @@ async fn run_clock(client: &Client, args: &Args, clock: &Clock) -> kevin::Result
         clock.label, clock.image, args.sessions, args.warm_pool, args.browser_timeout_secs
     ));
 
-    if args.warm_pool {
-        if let Err(err) = fill_warm_pool(client, args, clock).await {
-            let _ = drain_warm_pool(client, args, clock).await;
-            return Err(err);
-        }
+    if args.warm_pool
+        && let Err(err) = fill_warm_pool(client, args, clock).await
+    {
+        let _ = drain_warm_pool(client, args, clock).await;
+        return Err(err);
     }
 
     let wall_start = Instant::now();
@@ -247,10 +247,10 @@ async fn run_clock(client: &Client, args: &Args, clock: &Clock) -> kevin::Result
         terminate_start.elapsed().as_millis()
     );
 
-    if args.warm_pool {
-        if let Err(err) = drain_warm_pool(client, args, clock).await {
-            log_line(&format!("[{label}] warm pool drain failed: {err}"));
-        }
+    if args.warm_pool
+        && let Err(err) = drain_warm_pool(client, args, clock).await
+    {
+        log_line(&format!("[{label}] warm pool drain failed: {err}"));
     }
 
     if failed > 0 {

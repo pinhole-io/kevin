@@ -114,13 +114,12 @@ impl PoolReadyCheck for VsockReadyCheck {
         variant: ImageVariant,
     ) -> Result<(), String> {
         let client = VsockRpcClient::new(vsock);
-        let ready = match variant {
-            ImageVariant::Browser => {
-                client
-                    .wait_until_browser_ready(Duration::from_secs(90))
-                    .await
-            }
-            ImageVariant::Coding => client.wait_until_ready(Duration::from_secs(90)).await,
+        let ready = if variant.has_desktop() {
+            client
+                .wait_until_browser_ready(Duration::from_secs(90))
+                .await
+        } else {
+            client.wait_until_ready(Duration::from_secs(90)).await
         };
         ready.map_err(|err| err.to_string())
     }

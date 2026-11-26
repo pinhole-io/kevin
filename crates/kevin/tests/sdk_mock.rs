@@ -88,11 +88,33 @@ async fn mock_live_view_and_human_takeover() {
         .expect("live view");
     assert!(view.interactive());
     assert!(view.ws_url().contains("ws://"));
+    assert!(view.view_url().contains("http://"));
 
     session
         .release_human_control()
         .await
         .expect("release control");
     view.revoke().await.expect("revoke");
+    session.terminate().await.expect("terminate");
+}
+
+#[tokio::test]
+async fn mock_rejects_snapshot_when_profile_attached() {
+    let server = MockServer::start().await;
+    let client = server.client();
+    let session = client
+        .sessions()
+        .create(SessionSpec::desktop("debian-xfce-chromium:2026.12").profile("alice-bot"))
+        .await
+        .expect("create profiled session");
+
+    let err = session
+        .snapshot()
+        .await
+        .expect_err("snapshot must fail when a persistent profile is attached");
+    assert!(
+        err.to_string().to_ascii_lowercase().contains("profile"),
+        "unexpected error: {err}"
+    );
     session.terminate().await.expect("terminate");
 }

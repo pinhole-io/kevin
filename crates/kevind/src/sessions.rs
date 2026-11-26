@@ -27,8 +27,9 @@ use crate::artifacts::{ArtifactStore, LocalArtifactStore, VideoRecorder};
 use crate::gateway::{GatewayState, IssuedViewToken, ViewTokenStore};
 use crate::images::{ImageCatalog, ImageCatalogError};
 use crate::network::{
-    HOST_TAP_IP, ProxyForwarderHandle, TRANSPARENT_TCP_PORT, UpstreamProxy, VmNetns,
-    bind_listener_in_netns, spawn_transparent_forwarder,
+    HOST_TAP_IP, ProxyForwarderHandle, TRANSPARENT_DNS_PORT, TRANSPARENT_TCP_PORT, UpstreamProxy,
+    VmNetns, bind_listener_in_netns, bind_udp_in_netns, spawn_dns_forwarder_with_cancel,
+    spawn_transparent_forwarder_with_cancel,
 };
 use crate::observability::{LatencyTimer, MetricsRegistry};
 use crate::pool::{PoolTargetConfig, WarmPool};
@@ -72,6 +73,9 @@ pub enum SessionError {
     /// Invalid request arguments.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    /// Operation is rejected by current session state or variant precondition.
+    #[error("failed precondition: {0}")]
+    FailedPrecondition(String),
     /// Human currently holds interactive control; agent input is paused.
     #[error("human holds interactive control of session '{0}'")]
     HumanInControl(String),
@@ -92,6 +96,7 @@ impl SessionError {
                 tonic::Status::not_found(msg)
             }
             Self::InvalidArgument(msg) => tonic::Status::invalid_argument(msg),
+            Self::FailedPrecondition(msg) => tonic::Status::failed_precondition(msg),
             Self::HumanInControl(msg) => tonic::Status::failed_precondition(format!(
                 "human holds interactive control of session '{msg}'"
             )),
@@ -219,6 +224,24 @@ impl SessionManager {
                         VmNetns::simulated(&row.vm_id)
                     };
                     let rpc = VsockRpcClient::new(row.vsock_socket.clone());
+                    let restored_proxy = reconstruct_persisted_proxy(&row).map(Arc::new);
+                    let forwarder = if netns.real && netns.path.exists() {
+                        match self
+                            .spawn_netns_forwarders(&netns, restored_proxy.clone())
+                            .await
+                        {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                warn!(
+                                    session_id = %row.session_id,
+                                    "failed to rebind netns forwarders on reattach: {err}"
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let mut info = session_info_from_row(&row);
                     info.state = state as i32;
                     self.gateway
@@ -231,8 +254,8 @@ impl SessionManager {
                             handle,
                             netns,
                             rpc,
-                            _proxy: None,
-                            _forwarder: None,
+                            _proxy: restored_proxy,
+                            _forwarder: forwarder,
                             recorder: None,
                             profile_id: row.profile_id.clone(),
                             screenshot_per_action: row.screenshot_per_action,
@@ -370,15 +393,15 @@ impl SessionManager {
                     .map_err(|e| SessionError::InvalidArgument(e.to_string()))?,
             )
         };
-        if paths.variant == kevin_image::ImageVariant::Coding {
+        if !paths.variant.has_desktop() {
             if profile_id.is_some() {
                 return Err(SessionError::InvalidArgument(
-                    "coding image does not accept a browser profile".to_owned(),
+                    "headless image does not accept a browser profile".to_owned(),
                 ));
             }
             if recording.video_mp4 {
                 return Err(SessionError::InvalidArgument(
-                    "coding image does not accept video recording".to_owned(),
+                    "headless image does not accept video recording".to_owned(),
                 ));
             }
         }
@@ -452,11 +475,18 @@ impl SessionManager {
             warn!(session_id = %session_id, "reseed_and_sync failed: {err}");
         }
 
-        let forwarder = if let Some(ref upstream) = proxy {
-            self.spawn_proxy_for_netns(&netns, Arc::new(upstream.clone()))
-                .await?
-        } else {
-            None
+        let proxy_arc = proxy.clone().map(Arc::new);
+        let forwarder = match self.spawn_netns_forwarders(&netns, proxy_arc.clone()).await {
+            Ok(fwd) => fwd,
+            Err(err) => {
+                let _ = self.vmm.destroy(&handle).await;
+                netns.destroy().await;
+                if let Some(pid) = &profile_id {
+                    let _ = self.profiles.release_lease(pid, &session_id).await;
+                    let _ = self.store.clear_profile_lease(pid);
+                }
+                return Err(err);
+            }
         };
 
         self.artifacts.ensure_session_dir(&session_id).await?;
@@ -561,7 +591,7 @@ impl SessionManager {
                 handle,
                 netns,
                 rpc,
-                _proxy: proxy.map(Arc::new),
+                _proxy: proxy_arc,
                 _forwarder: forwarder,
                 recorder,
                 profile_id,
@@ -654,18 +684,33 @@ impl SessionManager {
         }
     }
 
-    async fn spawn_proxy_for_netns(
+    async fn spawn_netns_forwarders(
         &self,
         netns: &VmNetns,
-        upstream: Arc<UpstreamProxy>,
+        upstream: Option<Arc<UpstreamProxy>>,
     ) -> Result<Option<ProxyForwarderHandle>, SessionError> {
         if !netns.real {
             return Ok(None);
         }
-        let addr = SocketAddr::new(IpAddr::V4(HOST_TAP_IP), TRANSPARENT_TCP_PORT);
-        let std_listener = bind_listener_in_netns(&netns.path, addr)?;
-        let listener = tokio::net::TcpListener::from_std(std_listener)?;
-        Ok(Some(spawn_transparent_forwarder(listener, upstream, None)))
+        let tcp_addr = SocketAddr::new(IpAddr::V4(HOST_TAP_IP), TRANSPARENT_TCP_PORT);
+        let std_tcp = bind_listener_in_netns(&netns.path, tcp_addr)?;
+        let tcp_listener = tokio::net::TcpListener::from_std(std_tcp)?;
+
+        let dns_addr = SocketAddr::new(IpAddr::V4(HOST_TAP_IP), TRANSPARENT_DNS_PORT);
+        let std_dns_udp = bind_udp_in_netns(&netns.path, dns_addr)?;
+        let dns_udp = tokio::net::UdpSocket::from_std(std_dns_udp)?;
+        let std_dns_tcp = bind_listener_in_netns(&netns.path, dns_addr)?;
+        let dns_tcp = tokio::net::TcpListener::from_std(std_dns_tcp)?;
+
+        let cancel = CancellationToken::new();
+        spawn_transparent_forwarder_with_cancel(
+            tcp_listener,
+            upstream.clone(),
+            None,
+            cancel.clone(),
+        );
+        spawn_dns_forwarder_with_cancel(dns_udp, dns_tcp, upstream, None, cancel.clone());
+        Ok(Some(ProxyForwarderHandle::new(cancel)))
     }
 
     /// Returns session metadata.
@@ -720,7 +765,10 @@ impl SessionManager {
                         "-c".to_owned(),
                         "pkill -TERM -f chromium 2>/dev/null || true; i=0; while pgrep -f chromium >/dev/null 2>&1 && [ $i -lt 10 ]; do sleep 0.05; i=$((i + 1)); done; sync; umount /run/profile 2>/dev/null || sync".to_owned(),
                     ],
-                    env: Vec::new(),
+                    env: vec![v1::EnvVar {
+                        key: "USER".to_owned(),
+                        value: "root".to_owned(),
+                    }],
                     cwd: String::new(),
                     timeout_ms: 5_000,
                 };
@@ -804,17 +852,17 @@ impl SessionManager {
     ) -> Result<ScreenshotResponse, SessionError> {
         let timer = LatencyTimer::start();
         let sid = req.session_id.clone();
-        let live = self.live.lock().await;
-        let session = live
-            .get(&sid)
-            .ok_or_else(|| SessionError::NotFound(sid.clone()))?;
-        let mut agent_req = req.clone();
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&sid)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(sid.clone()))?
+        };
+        let mut agent_req = req;
         agent_req.session_id.clear();
-        let resp = session
-            .rpc
+        let resp = rpc
             .call(agent_request::Payload::Screenshot(agent_req))
             .await?;
-        drop(live);
         self.metrics.observe_screenshot_ms(timer.elapsed_ms());
         let mut shot = match resp.payload {
             Some(v1::agent_response::Payload::Screenshot(s)) => s,
@@ -843,7 +891,7 @@ impl SessionManager {
     pub async fn act(&self, req: ActRequest) -> Result<ActResponse, SessionError> {
         let timer = LatencyTimer::start();
         let sid = req.session_id.clone();
-        let (rpc, screenshot_per_action, human) = {
+        let (rpc, screenshot_per_action) = {
             let live = self.live.lock().await;
             let session = live
                 .get(&sid)
@@ -851,13 +899,8 @@ impl SessionManager {
             if session.human_in_control {
                 return Err(SessionError::HumanInControl(sid));
             }
-            (
-                VsockRpcClient::new(session.handle.vsock_socket.clone()),
-                session.screenshot_per_action,
-                session.human_in_control,
-            )
+            (session.rpc.clone(), session.screenshot_per_action)
         };
-        let _ = human;
         let mut agent_req = req;
         let action_summary = action_summary(&agent_req);
         agent_req.session_id.clear();
@@ -934,11 +977,13 @@ impl SessionManager {
 
     /// Guest agent ping: version, uptime, and whether Chromium CDP is accepting connections.
     pub async fn ping_session(&self, session_id: &str) -> Result<PongResponse, SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(session_id)
-            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
-        Ok(session.rpc.ping().await?)
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?
+        };
+        Ok(rpc.ping().await?)
     }
 
     /// Blocks until guest Chromium CDP accepts TCP, or until `timeout_ms`.
@@ -977,13 +1022,15 @@ impl SessionManager {
         payload: agent_request::Payload,
         guest_timeout: Duration,
     ) -> Result<WaitResponse, SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(&session_id)
-            .ok_or_else(|| SessionError::NotFound(session_id))?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(session_id))?
+        };
         // Host deadline must outlive the guest wait or the vsock RPC aborts early.
         let host_timeout = guest_timeout + Duration::from_secs(15);
-        let resp = session.rpc.call_with_timeout(payload, host_timeout).await?;
+        let resp = rpc.call_with_timeout(payload, host_timeout).await?;
         match resp.payload {
             Some(v1::agent_response::Payload::Wait(w)) => Ok(w),
             _ => Ok(WaitResponse::default()),
@@ -992,12 +1039,13 @@ impl SessionManager {
 
     /// Reads the guest clipboard (`CU-6`).
     pub async fn read_clipboard(&self, session_id: &str) -> Result<ClipboardData, SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(session_id)
-            .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
-        let resp = session
-            .rpc
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?
+        };
+        let resp = rpc
             .call(agent_request::Payload::ReadClipboard(Empty {}))
             .await?;
         match resp.payload {
@@ -1008,14 +1056,15 @@ impl SessionManager {
 
     /// Writes the guest clipboard (`CU-6`).
     pub async fn write_clipboard(&self, req: WriteClipboardRequest) -> Result<(), SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(&req.session_id)
-            .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&req.session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?
+        };
         let mut agent_req = req;
         agent_req.session_id.clear();
-        let _ = session
-            .rpc
+        let _ = rpc
             .call(agent_request::Payload::WriteClipboard(agent_req))
             .await?;
         Ok(())
@@ -1042,35 +1091,43 @@ impl SessionManager {
         req: RestartBrowserRequest,
     ) -> Result<BrowserInfo, SessionError> {
         let sid = req.session_id.clone();
-        let live = self.live.lock().await;
-        let session = live
-            .get(&sid)
-            .ok_or_else(|| SessionError::NotFound(sid.clone()))?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&sid)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(sid.clone()))?
+        };
         let mut agent_req = req;
         agent_req.session_id.clear();
-        let _ = session
-            .rpc
+        let _ = rpc
             .call(agent_request::Payload::RestartBrowser(agent_req))
             .await?;
-        drop(live);
         self.browser_info(&sid).await
     }
 
     /// Executes a guest command (`SH-1`).
     pub async fn exec(&self, req: ExecRequest) -> Result<ExecResponse, SessionError> {
         let sid = req.session_id.clone();
-        let live = self.live.lock().await;
-        let session = live
-            .get(&sid)
-            .ok_or_else(|| SessionError::NotFound(sid.clone()))?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&sid)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(sid.clone()))?
+        };
         let summary = format!("exec {}", req.argv.join(" "));
+        let raw_timeout_ms = if req.timeout_ms == 0 {
+            60_000
+        } else {
+            req.timeout_ms
+        };
+        let clamped_timeout_ms = raw_timeout_ms.clamp(100, 3_600_000);
+        let host_timeout = Duration::from_millis(clamped_timeout_ms) + Duration::from_secs(15);
         let mut agent_req = req;
         agent_req.session_id.clear();
-        let resp = session
-            .rpc
-            .call(agent_request::Payload::Exec(agent_req))
+        agent_req.timeout_ms = clamped_timeout_ms;
+        let resp = rpc
+            .call_with_timeout(agent_request::Payload::Exec(agent_req), host_timeout)
             .await?;
-        drop(live);
         if let Ok(session_id) = SessionId::parse(&sid) {
             let _ = self
                 .artifacts
@@ -1096,11 +1153,11 @@ impl SessionManager {
 
     /// Reads a guest file (`SH-3`).
     pub async fn read_file(&self, req: ReadFileRequest) -> Result<FileBytesResponse, SessionError> {
-        self.forward_file_bytes(
-            req.session_id.clone(),
-            agent_request::Payload::ReadFile(req),
-        )
-        .await
+        let session_id = req.session_id.clone();
+        let mut agent_req = req;
+        agent_req.session_id.clear();
+        self.forward_file_bytes(session_id, agent_request::Payload::ReadFile(agent_req))
+            .await
     }
 
     async fn forward_file_bytes(
@@ -1108,11 +1165,13 @@ impl SessionManager {
         session_id: String,
         payload: agent_request::Payload,
     ) -> Result<FileBytesResponse, SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(&session_id)
-            .ok_or_else(|| SessionError::NotFound(session_id))?;
-        let resp = session.rpc.call(payload).await?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(session_id))?
+        };
+        let resp = rpc.call(payload).await?;
         match resp.payload {
             Some(v1::agent_response::Payload::FileBytes(b)) => Ok(b),
             _ => Ok(FileBytesResponse::default()),
@@ -1121,14 +1180,15 @@ impl SessionManager {
 
     /// Writes a guest file (`SH-3`).
     pub async fn write_file(&self, req: WriteFileRequest) -> Result<(), SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(&req.session_id)
-            .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&req.session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?
+        };
         let mut agent_req = req;
         agent_req.session_id.clear();
-        let _ = session
-            .rpc
+        let _ = rpc
             .call(agent_request::Payload::WriteFile(agent_req))
             .await?;
         Ok(())
@@ -1136,16 +1196,15 @@ impl SessionManager {
 
     /// Lists a guest directory (`SH-3`).
     pub async fn list_dir(&self, req: ListDirRequest) -> Result<ListDirResponse, SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(&req.session_id)
-            .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&req.session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?
+        };
         let mut agent_req = req;
         agent_req.session_id.clear();
-        let resp = session
-            .rpc
-            .call(agent_request::Payload::ListDir(agent_req))
-            .await?;
+        let resp = rpc.call(agent_request::Payload::ListDir(agent_req)).await?;
         match resp.payload {
             Some(v1::agent_response::Payload::ListDir(l)) => Ok(l),
             _ => Ok(ListDirResponse::default()),
@@ -1154,31 +1213,40 @@ impl SessionManager {
 
     /// Deletes a guest file or directory (`SH-3`).
     pub async fn delete_file(&self, req: DeleteFileRequest) -> Result<(), SessionError> {
-        let live = self.live.lock().await;
-        let session = live
-            .get(&req.session_id)
-            .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?;
+        let rpc = {
+            let live = self.live.lock().await;
+            live.get(&req.session_id)
+                .map(|s| s.rpc.clone())
+                .ok_or_else(|| SessionError::NotFound(req.session_id.clone()))?
+        };
         let mut agent_req = req;
         agent_req.session_id.clear();
-        let _ = session
-            .rpc
+        let _ = rpc
             .call(agent_request::Payload::DeleteFile(agent_req))
             .await?;
         Ok(())
     }
 
-    /// Issues a live-view token and returns the noVNC WebSocket URL (`LV-1..LV-3`).
+    /// Issues a live-view token and returns the WebSocket and HTML5 viewer URLs (`LV-1..LV-3`).
     pub async fn create_live_view(
         &self,
         req: CreateLiveViewRequest,
     ) -> Result<LiveViewInfo, SessionError> {
         let sid = SessionId::parse(&req.session_id)
             .map_err(|e| SessionError::InvalidArgument(e.to_string()))?;
-        {
+        let image_tag = {
             let live = self.live.lock().await;
-            if !live.contains_key(sid.as_str()) {
-                return Err(SessionError::NotFound(sid.as_str().to_owned()));
-            }
+            let session = live
+                .get(sid.as_str())
+                .ok_or_else(|| SessionError::NotFound(sid.as_str().to_owned()))?;
+            ImageTag::parse(&session.info.image)
+                .map_err(|e| SessionError::InvalidArgument(e.to_string()))?
+        };
+        let paths = self.boot_paths_reload_once(&image_tag).await?;
+        if !paths.variant.has_desktop() {
+            return Err(SessionError::FailedPrecondition(
+                "image variant does not provide a desktop display for live view".to_owned(),
+            ));
         }
         let ttl = Duration::from_secs(if req.ttl_secs == 0 { 600 } else { req.ttl_secs });
         let issued: IssuedViewToken = self
@@ -1220,6 +1288,7 @@ impl SessionManager {
                 seconds: expires,
                 nanos: 0,
             }),
+            view_url: self.gateway.live_view_url(&sid, &issued.raw_secret),
         })
     }
 
@@ -1244,6 +1313,7 @@ impl SessionManager {
         session.info.human_in_control = false;
         self.store.set_human_in_control(session_id, false)?;
         drop(live);
+        self.tokens.revoke_session(session_id).await;
         if let Ok(sid) = SessionId::parse(session_id) {
             let _ = self
                 .artifacts
@@ -1279,6 +1349,11 @@ impl SessionManager {
             let session = live
                 .get(session_id)
                 .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
+            if session.profile_id.is_some() || !session.info.profile_id.is_empty() {
+                return Err(SessionError::FailedPrecondition(
+                    "cannot snapshot a session with an attached persistent profile".to_owned(),
+                ));
+            }
             (
                 session.handle.clone(),
                 ImageTag::parse(&session.info.image)
@@ -1405,9 +1480,9 @@ impl SessionManager {
             .map_err(|_| SessionError::ImageNotFound(image.as_str().to_owned()))?;
         let upstream = proxy.as_ref().map(UpstreamProxy::from_proto).transpose()?;
         let recording = recording.unwrap_or_default();
-        if paths.variant == kevin_image::ImageVariant::Coding && recording.video_mp4 {
+        if !paths.variant.has_desktop() && recording.video_mp4 {
             return Err(SessionError::InvalidArgument(
-                "coding image does not accept video recording".to_owned(),
+                "headless image does not accept video recording".to_owned(),
             ));
         }
         let ttl_secs = if ttl_secs == 0 { 30 * 60 } else { ttl_secs };
@@ -1468,11 +1543,17 @@ impl SessionManager {
                 )
                 .await;
 
-            let forwarder = if let Some(ref up) = upstream {
-                self.spawn_proxy_for_netns(&netns, Arc::new(up.clone()))
-                    .await?
-            } else {
-                None
+            let upstream_arc = upstream.clone().map(Arc::new);
+            let forwarder = match self
+                .spawn_netns_forwarders(&netns, upstream_arc.clone())
+                .await
+            {
+                Ok(fwd) => fwd,
+                Err(err) => {
+                    let _ = self.vmm.destroy(&handle).await;
+                    netns.destroy().await;
+                    return Err(err);
+                }
             };
 
             self.artifacts.ensure_session_dir(&session_id).await?;
@@ -1545,7 +1626,7 @@ impl SessionManager {
                     handle,
                     netns,
                     rpc,
-                    _proxy: upstream.clone().map(Arc::new),
+                    _proxy: upstream_arc,
                     _forwarder: forwarder,
                     recorder,
                     profile_id: None,
@@ -1649,6 +1730,24 @@ impl SessionManager {
     }
 }
 
+fn reconstruct_persisted_proxy(row: &SessionRow) -> Option<UpstreamProxy> {
+    let host = row.proxy_host.as_ref()?.clone();
+    let port = row.proxy_port?;
+    let scheme = v1::ProxyScheme::try_from(row.proxy_scheme.unwrap_or(0)).ok()?;
+    if scheme == v1::ProxyScheme::Unspecified {
+        return None;
+    }
+    Some(UpstreamProxy {
+        scheme,
+        host,
+        port,
+        username: None,
+        password: None,
+        timezone: None,
+        locale: None,
+    })
+}
+
 fn session_info_from_row(row: &SessionRow) -> SessionInfo {
     SessionInfo {
         session_id: row.session_id.as_str().to_owned(),
@@ -1691,5 +1790,437 @@ fn action_summary(req: &ActRequest) -> String {
         Some(act_request::Action::Wait(a)) => format!("wait({}ms)", a.duration_ms),
         Some(act_request::Action::Screenshot(_)) => "screenshot".to_owned(),
         None => "unknown".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use kevin_image::{DEFAULT_KERNEL_VERSION, ImageManifest, ImageVariant};
+    use kevin_proto::frame::{decode_frame_len, decode_payload, encode_frame};
+    use kevin_proto::v1::{AgentRequest, AgentResponse, agent_response};
+    use kevin_vmm::FakeVmm;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    use super::*;
+    use crate::gateway::start_gateway;
+    use crate::images::ensure_placeholder_image_files;
+
+    struct VsockSimVmm {
+        inner: FakeVmm,
+    }
+
+    impl VsockSimVmm {
+        fn new(base_dir: PathBuf) -> Self {
+            Self {
+                inner: FakeVmm::new(base_dir),
+            }
+        }
+
+        fn spawn_mock_agent(vsock_path: PathBuf) {
+            if vsock_path.exists() {
+                let _ = std::fs::remove_file(&vsock_path);
+            }
+            let listener = UnixListener::bind(&vsock_path).expect("bind mock vsock");
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut line = Vec::new();
+                        let mut b = [0_u8; 1];
+                        while line.len() < 64 {
+                            if stream.read_exact(&mut b).await.is_err() {
+                                return;
+                            }
+                            line.push(b[0]);
+                            if b[0] == b'\n' {
+                                break;
+                            }
+                        }
+                        if line == b"CONNECT 5002\n" {
+                            if stream.write_all(b"OK 5002\nRFB 003.008\n").await.is_err() {
+                                return;
+                            }
+                            let mut sink = [0_u8; 256];
+                            while let Ok(n) = stream.read(&mut sink).await {
+                                if n == 0 {
+                                    break;
+                                }
+                            }
+                            return;
+                        }
+                        if stream.write_all(b"OK 5000\n").await.is_err() {
+                            return;
+                        }
+                        let mut hdr = [0_u8; 4];
+                        if stream.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        let Ok(len) = decode_frame_len(hdr) else {
+                            return;
+                        };
+                        let mut body = vec![0_u8; len];
+                        if stream.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let Ok(req) = decode_payload::<AgentRequest>(&body) else {
+                            return;
+                        };
+                        let payload = match req.payload {
+                            Some(agent_request::Payload::Ping(_)) => {
+                                Some(agent_response::Payload::Pong(PongResponse {
+                                    agent_version: "test".to_owned(),
+                                    uptime_ms: 1,
+                                    browser_ready: true,
+                                }))
+                            }
+                            Some(agent_request::Payload::ReseedAndSync(_)) => {
+                                Some(agent_response::Payload::Ok(Empty {}))
+                            }
+                            Some(agent_request::Payload::Exec(exec_req)) => {
+                                if exec_req.argv.first().map(String::as_str) == Some("slow") {
+                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                }
+                                Some(agent_response::Payload::Exec(ExecResponse {
+                                    exit_code: 0,
+                                    stdout: exec_req.timeout_ms.to_string().into_bytes(),
+                                    stderr: Vec::new(),
+                                    timed_out: false,
+                                }))
+                            }
+                            _ => Some(agent_response::Payload::Ok(Empty {})),
+                        };
+                        let resp = AgentResponse {
+                            request_id: req.request_id,
+                            error: String::new(),
+                            payload,
+                        };
+                        if let Ok(frame) = encode_frame(&resp) {
+                            let _ = stream.write_all(&frame).await;
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[async_trait]
+    impl Vmm for VsockSimVmm {
+        async fn boot(&self, spec: &VmSpec) -> Result<VmHandle, kevin_vmm::VmmError> {
+            let handle = self.inner.boot(spec).await?;
+            Self::spawn_mock_agent(handle.vsock_socket.clone());
+            Ok(handle)
+        }
+
+        async fn restore(&self, spec: &RestoreSpec) -> Result<VmHandle, kevin_vmm::VmmError> {
+            let handle = self.inner.restore(spec).await?;
+            Self::spawn_mock_agent(handle.vsock_socket.clone());
+            Ok(handle)
+        }
+
+        async fn snapshot(
+            &self,
+            handle: &VmHandle,
+            target_dir: &std::path::Path,
+            kind: SnapshotType,
+        ) -> Result<SnapshotFiles, kevin_vmm::VmmError> {
+            self.inner.snapshot(handle, target_dir, kind).await
+        }
+
+        async fn pause(&self, handle: &VmHandle) -> Result<(), kevin_vmm::VmmError> {
+            self.inner.pause(handle).await
+        }
+
+        async fn resume(&self, handle: &VmHandle) -> Result<(), kevin_vmm::VmmError> {
+            self.inner.resume(handle).await
+        }
+
+        async fn reattach(
+            &self,
+            handle: &VmHandle,
+        ) -> Result<kevin_vmm::VmState, kevin_vmm::VmmError> {
+            self.inner.reattach(handle).await
+        }
+
+        async fn destroy(&self, handle: &VmHandle) -> Result<(), kevin_vmm::VmmError> {
+            self.inner.destroy(handle).await
+        }
+    }
+
+    async fn setup_test_manager() -> (tempfile::TempDir, Arc<SessionManager>, CancellationToken) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let images_dir = tmp.path().join("images");
+        let browser_dir = images_dir.join("debian-xfce-chromium__2026.12");
+        ensure_placeholder_image_files(&browser_dir)
+            .await
+            .expect("placeholders");
+        let browser_manifest = ImageManifest {
+            tag: ImageTag::parse("debian-xfce-chromium:2026.12").expect("tag"),
+            variant: ImageVariant::Browser,
+            kernel_version: DEFAULT_KERNEL_VERSION.to_owned(),
+            kernel_sha256: "k".to_owned(),
+            rootfs_sha256: "r".to_owned(),
+            rootfs_path: browser_dir.join("rootfs.ext4"),
+            kernel_path: browser_dir.join("vmlinux"),
+            overlay_template_path: browser_dir.join("overlay-template.ext4"),
+            blank_profile_path: browser_dir.join("profile-blank.ext4"),
+            golden_snapshot: None,
+        };
+        let catalog = ImageCatalog::new(&images_dir);
+        catalog.insert(browser_manifest).await;
+
+        let coding_dir = images_dir.join("debian-coding__2026.12");
+        ensure_placeholder_image_files(&coding_dir)
+            .await
+            .expect("coding placeholders");
+        let coding_manifest = ImageManifest {
+            tag: ImageTag::parse("debian-coding:2026.12").expect("coding tag"),
+            variant: ImageVariant::Coding,
+            kernel_version: DEFAULT_KERNEL_VERSION.to_owned(),
+            kernel_sha256: "k".to_owned(),
+            rootfs_sha256: "r".to_owned(),
+            rootfs_path: coding_dir.join("rootfs.ext4"),
+            kernel_path: coding_dir.join("vmlinux"),
+            overlay_template_path: coding_dir.join("overlay-template.ext4"),
+            blank_profile_path: coding_dir.join("profile-blank.ext4"),
+            golden_snapshot: None,
+        };
+        catalog.insert(coding_manifest).await;
+
+        let ws_dir = images_dir.join("debian-workstation__2026.12");
+        ensure_placeholder_image_files(&ws_dir)
+            .await
+            .expect("workstation placeholders");
+        let ws_manifest = ImageManifest {
+            tag: ImageTag::parse("debian-workstation:2026.12").expect("workstation tag"),
+            variant: ImageVariant::Workstation,
+            kernel_version: DEFAULT_KERNEL_VERSION.to_owned(),
+            kernel_sha256: "k".to_owned(),
+            rootfs_sha256: "r".to_owned(),
+            rootfs_path: ws_dir.join("rootfs.ext4"),
+            kernel_path: ws_dir.join("vmlinux"),
+            overlay_template_path: ws_dir.join("overlay-template.ext4"),
+            blank_profile_path: ws_dir.join("profile-blank.ext4"),
+            golden_snapshot: None,
+        };
+        catalog.insert(ws_manifest).await;
+
+        let metrics = Arc::new(MetricsRegistry::default());
+        let tokens = ViewTokenStore::default();
+        let cancel = CancellationToken::new();
+        let gateway = start_gateway(
+            "127.0.0.1:0".parse().expect("addr"),
+            tokens.clone(),
+            Arc::clone(&metrics),
+            cancel.clone(),
+        )
+        .await
+        .expect("gateway");
+
+        let vmm = Arc::new(VsockSimVmm::new(tmp.path().join("vms")));
+        let mgr = SessionManager::bootstrap(
+            vmm,
+            tmp.path(),
+            catalog,
+            gateway,
+            tokens,
+            metrics,
+            false,
+            16,
+            10_000,
+            10_000,
+        )
+        .await
+        .expect("bootstrap");
+
+        (tmp, mgr, cancel)
+    }
+
+    #[tokio::test]
+    async fn slow_exec_does_not_hold_global_live_lock_or_ignore_default_timeout() {
+        let (_tmp, mgr, cancel) = setup_test_manager().await;
+        let s1 = mgr
+            .create_session(CreateSessionRequest {
+                image: "debian-xfce-chromium:2026.12".to_owned(),
+                vcpus: 2,
+                memory_mib: 1024,
+                ..Default::default()
+            })
+            .await
+            .expect("create s1");
+        let s2 = mgr
+            .create_session(CreateSessionRequest {
+                image: "debian-xfce-chromium:2026.12".to_owned(),
+                vcpus: 2,
+                memory_mib: 1024,
+                ..Default::default()
+            })
+            .await
+            .expect("create s2");
+
+        let mgr_slow = Arc::clone(&mgr);
+        let s1_id = s1.session_id.clone();
+        let slow_handle = tokio::spawn(async move {
+            mgr_slow
+                .exec(ExecRequest {
+                    session_id: s1_id,
+                    argv: vec!["slow".to_owned()],
+                    env: Vec::new(),
+                    cwd: String::new(),
+                    timeout_ms: 0,
+                })
+                .await
+                .expect("slow exec")
+        });
+
+        // Give `slow_handle` a moment to enter `exec` and start awaiting vsock I/O.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let start = std::time::Instant::now();
+        let fast = mgr
+            .exec(ExecRequest {
+                session_id: s2.session_id.clone(),
+                argv: vec!["fast".to_owned()],
+                env: Vec::new(),
+                cwd: String::new(),
+                timeout_ms: 0,
+            })
+            .await
+            .expect("fast exec");
+        let fast_elapsed = start.elapsed();
+
+        let slow_out = slow_handle.await.expect("join slow");
+        cancel.cancel();
+
+        assert!(
+            fast_elapsed < Duration::from_millis(200),
+            "concurrent exec on s2 blocked on global live mutex ({fast_elapsed:?})"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&fast.stdout),
+            "60000",
+            "timeout_ms = 0 should default to 60_000ms"
+        );
+        assert_eq!(String::from_utf8_lossy(&slow_out.stdout), "60000");
+    }
+
+    #[tokio::test]
+    async fn live_view_coding_guard_release_control_disconnect_and_profile_snapshot_guard() {
+        use futures_util::StreamExt;
+
+        let (_tmp, mgr, cancel) = setup_test_manager().await;
+
+        // 1. Coding image must reject create_live_view
+        let coding = mgr
+            .create_session(CreateSessionRequest {
+                image: "debian-coding:2026.12".to_owned(),
+                vcpus: 2,
+                memory_mib: 1024,
+                ..Default::default()
+            })
+            .await
+            .expect("create coding");
+        let coding_lv = mgr
+            .create_live_view(CreateLiveViewRequest {
+                session_id: coding.session_id.clone(),
+                interactive: false,
+                ttl_secs: 60,
+            })
+            .await;
+        assert!(
+            coding_lv.is_err(),
+            "headless coding session must reject create_live_view"
+        );
+
+        // 2. Profile-attached session must reject snapshot_session
+        let profiled = mgr
+            .create_session(CreateSessionRequest {
+                image: "debian-xfce-chromium:2026.12".to_owned(),
+                vcpus: 2,
+                memory_mib: 1024,
+                profile_id: "bot-profile-1".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("create profiled");
+        let snap_res = mgr
+            .snapshot_session(&profiled.session_id, false, "forbid-profile-snap")
+            .await;
+        assert!(
+            snap_res.is_err(),
+            "snapshot_session must reject sessions with a persistent profile"
+        );
+
+        // 3. Interactive live_view returns view_url AND release_control revokes token + closes active WS
+        let view = mgr
+            .create_live_view(CreateLiveViewRequest {
+                session_id: profiled.session_id.clone(),
+                interactive: true,
+                ttl_secs: 60,
+            })
+            .await
+            .expect("create interactive live view");
+        assert!(
+            view.view_url.starts_with("http://127.0.0.1:"),
+            "view_url must be populated, got {:?}",
+            view.view_url
+        );
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(&view.ws_url)
+            .await
+            .expect("connect interactive live view ws");
+        let first_frame = ws.next().await.expect("greeting frame").expect("ws ok");
+        assert!(matches!(
+            first_frame,
+            tokio_tungstenite::tungstenite::Message::Binary(_)
+        ));
+
+        mgr.release_control(&profiled.session_id)
+            .await
+            .expect("release control");
+
+        // Active interactive WS must disconnect promptly on release_control
+        let closed = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(Ok(msg)) = ws.next().await {
+                if msg.is_close() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "active interactive live-view WS must disconnect when release_control is called"
+        );
+
+        // Reconnecting with the revoked token must fail with 401
+        let reconnect = tokio_tungstenite::connect_async(&view.ws_url).await;
+        assert!(
+            reconnect.is_err(),
+            "revoked token must be rejected after release_control"
+        );
+
+        // 4. Workstation image supports persistent profiles and live view
+        let workstation = mgr
+            .create_session(CreateSessionRequest {
+                image: "debian-workstation:2026.12".to_owned(),
+                vcpus: 2,
+                memory_mib: 2048,
+                profile_id: "workstation-bot-1".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("create workstation with profile");
+        let ws_lv = mgr
+            .create_live_view(CreateLiveViewRequest {
+                session_id: workstation.session_id.clone(),
+                interactive: false,
+                ttl_secs: 60,
+            })
+            .await
+            .expect("workstation must support create_live_view");
+        assert!(ws_lv.view_url.contains("/view/"));
+
+        cancel.cancel();
     }
 }

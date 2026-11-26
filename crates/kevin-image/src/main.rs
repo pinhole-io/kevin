@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use kevin_image::{
-    BuildImageOptions, DEFAULT_KERNEL_VERSION, ImageManifest, ImageVariant, build_image,
-    capture_golden_snapshot, fetch_pinned_kernel,
+    BuildImageOptions, DEFAULT_KERNEL_VERSION, GoldenSnapshotOptions, ImageManifest, ImageVariant,
+    build_image, capture_golden_snapshot, fetch_pinned_kernel,
 };
 use kevin_proto::{ImageTag, Resolution};
 use kevin_vmm::{FirecrackerVmm, JailerConfig};
@@ -29,7 +29,7 @@ enum Commands {
         dockerfile: PathBuf,
         #[arg(long)]
         tag: String,
-        /// Workload baked into the image. `browser` waits for CDP. `coding` waits for the agent.
+        /// Workload baked into the image. `browser` and `workstation` wait for CDP; `coding` waits for the agent.
         #[arg(long, value_enum, default_value_t = CliImageVariant::Browser)]
         variant: CliImageVariant,
         #[arg(long)]
@@ -148,11 +148,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &vmm,
                 &mut loaded,
                 &manifest,
-                vcpus,
-                memory_mib,
-                resolution,
-                Duration::from_secs(settle_secs),
-                true,
+                &GoldenSnapshotOptions {
+                    vcpus,
+                    memory_mib,
+                    resolution,
+                    settle_wait: Duration::from_secs(settle_secs),
+                    wait_until_ready: true,
+                },
             )
             .await?;
             println!("{}", serde_json::to_string_pretty(&snap)?);
@@ -170,6 +172,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 enum CliImageVariant {
     Browser,
     Coding,
+    Workstation,
 }
 
 impl From<CliImageVariant> for ImageVariant {
@@ -177,6 +180,7 @@ impl From<CliImageVariant> for ImageVariant {
         match value {
             CliImageVariant::Browser => ImageVariant::Browser,
             CliImageVariant::Coding => ImageVariant::Coding,
+            CliImageVariant::Workstation => ImageVariant::Workstation,
         }
     }
 }

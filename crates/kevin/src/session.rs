@@ -685,6 +685,7 @@ impl LiveViewBuilder {
             session_id: self.session_id,
             token_id: resp.token_id,
             ws_url: resp.ws_url,
+            view_url: resp.view_url,
             interactive: resp.interactive,
             rpc: self.rpc,
         })
@@ -706,6 +707,7 @@ pub struct LiveView {
     session_id: SessionId,
     token_id: String,
     ws_url: String,
+    view_url: String,
     interactive: bool,
     rpc: KevinDaemonClient<Channel>,
 }
@@ -715,6 +717,12 @@ impl LiveView {
     #[must_use]
     pub fn ws_url(&self) -> &str {
         &self.ws_url
+    }
+
+    /// Returns the self-contained HTML5 viewer URL containing the scoped token.
+    #[must_use]
+    pub fn view_url(&self) -> &str {
+        &self.view_url
     }
 
     /// Returns the server-side token identifier for auditing or revocation.

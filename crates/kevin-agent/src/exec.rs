@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use kevin_proto::v1::{
@@ -18,6 +19,11 @@ use tokio::time::timeout;
 pub const MAX_EXEC_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum single-RPC file read size (16 MiB).
 pub const MAX_FILE_RPC_BYTES: usize = 16 * 1024 * 1024;
+/// Default guest command timeout when `timeout_ms` is omitted (`0`).
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 60_000;
+/// Unprivileged guest UID/GID (`agent:agent`).
+const AGENT_UID: u32 = 1000;
+const AGENT_GID: u32 = 1000;
 
 /// Error returned by guest exec, file, or system operations.
 #[derive(Debug, Error)]
@@ -71,6 +77,23 @@ pub async fn run_exec(req: &ExecRequest) -> Result<ExecResponse, GuestOpError> {
         let cwd = validate_guest_path(&req.cwd)?;
         cmd.current_dir(cwd);
     }
+
+    let run_as_agent =
+        should_run_as_agent_user(req, is_euid_root(), Path::new("/home/agent").is_dir());
+    if run_as_agent {
+        #[cfg(unix)]
+        {
+            cmd.uid(AGENT_UID);
+            cmd.gid(AGENT_GID);
+        }
+        if !req.env.iter().any(|e| e.key == "HOME") {
+            cmd.env("HOME", "/home/agent");
+        }
+        if !req.env.iter().any(|e| e.key == "USER") {
+            cmd.env("USER", "agent");
+        }
+    }
+
     for env in &req.env {
         cmd.env(&env.key, &env.value);
     }
@@ -79,22 +102,48 @@ pub async fn run_exec(req: &ExecRequest) -> Result<ExecResponse, GuestOpError> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_task = tokio::spawn(read_bounded(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
-    let stderr_task = tokio::spawn(read_bounded(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
+    let stdout_buf = Arc::new(StdMutex::new(Vec::new()));
+    let stderr_buf = Arc::new(StdMutex::new(Vec::new()));
 
-    let wait_dur = Duration::from_millis(req.timeout_ms.clamp(100, 3_600_000));
+    let mut stdout_task = tokio::spawn(read_bounded(
+        stdout_pipe,
+        MAX_EXEC_OUTPUT_BYTES,
+        Arc::clone(&stdout_buf),
+    ));
+    let mut stderr_task = tokio::spawn(read_bounded(
+        stderr_pipe,
+        MAX_EXEC_OUTPUT_BYTES,
+        Arc::clone(&stderr_buf),
+    ));
+
+    let raw_timeout = if req.timeout_ms == 0 {
+        DEFAULT_EXEC_TIMEOUT_MS
+    } else {
+        req.timeout_ms
+    };
+    let wait_dur = Duration::from_millis(raw_timeout.clamp(100, 3_600_000));
     let (exit_code, timed_out) = match timeout(wait_dur, child.wait()).await {
         Ok(Ok(status)) => (status.code().unwrap_or(-1), false),
-        Ok(Err(err)) => return Err(GuestOpError::Io(err)),
+        Ok(Err(err)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(GuestOpError::Io(err));
+        }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = child.start_kill();
+            let _ = timeout(Duration::from_millis(500), child.wait()).await;
             (-1, true)
         }
     };
 
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
+    let pipe_grace = Duration::from_millis(50);
+    tokio::join!(
+        finish_pipe_task(&mut stdout_task, pipe_grace),
+        finish_pipe_task(&mut stderr_task, pipe_grace),
+    );
+
+    let stdout = std::mem::take(&mut *stdout_buf.lock().unwrap_or_else(|e| e.into_inner()));
+    let stderr = std::mem::take(&mut *stderr_buf.lock().unwrap_or_else(|e| e.into_inner()));
 
     Ok(ExecResponse {
         exit_code,
@@ -104,24 +153,83 @@ pub async fn run_exec(req: &ExecRequest) -> Result<ExecResponse, GuestOpError> {
     })
 }
 
-async fn read_bounded<R>(pipe: Option<R>, cap: usize) -> Vec<u8>
+async fn finish_pipe_task(task: &mut tokio::task::JoinHandle<()>, grace: Duration) {
+    if timeout(grace, &mut *task).await.is_err() {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+async fn read_bounded<R>(pipe: Option<R>, cap: usize, sink_buf: Arc<StdMutex<Vec<u8>>>)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let Some(mut reader) = pipe else {
-        return Vec::new();
+        return;
     };
-    let mut buf = Vec::new();
+    let mut captured = 0_usize;
     let mut chunk = [0_u8; 8192];
-    while buf.len() < cap {
-        let remaining = cap - buf.len();
+    while captured < cap {
+        let remaining = cap - captured;
         let n = remaining.min(chunk.len());
         match reader.read(&mut chunk[..n]).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => buf.extend_from_slice(&chunk[..read]),
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                captured += read;
+                sink_buf
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend_from_slice(&chunk[..read]);
+            }
         }
     }
-    buf
+    // Drain excess bytes past `cap` so noisy children do not receive premature SIGPIPE.
+    let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+}
+
+fn is_euid_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and reads process credentials.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn should_run_as_agent_user(req: &ExecRequest, is_root: bool, agent_home_exists: bool) -> bool {
+    if !is_root || !agent_home_exists {
+        return false;
+    }
+    if req.cwd == "/root" || req.cwd.starts_with("/root/") {
+        return false;
+    }
+    let wants_root = req.env.iter().any(|e| {
+        (e.key == "USER" && e.value == "root")
+            || (e.key == "HOME" && e.value == "/root")
+            || (e.key == "KEVIN_EXEC_AS_ROOT" && e.value == "1")
+    });
+    !wants_root
+}
+
+fn is_agent_owned_path(path: &Path) -> bool {
+    path.starts_with("/workspace") || path.starts_with("/home/agent")
+}
+
+fn missing_agent_ancestors(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if !is_agent_owned_path(dir) || dir.exists() {
+            break;
+        }
+        dirs.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+    dirs.reverse();
+    dirs
 }
 
 /// Reads a bounded guest file (`SH-3`).
@@ -141,6 +249,7 @@ pub async fn read_file(req: &ReadFileRequest) -> Result<FileBytesResponse, Guest
 /// Writes bytes to a guest file with explicit permissions (`SH-3`).
 pub async fn write_file(req: &WriteFileRequest) -> Result<(), GuestOpError> {
     let path = validate_guest_path(&req.path)?;
+    let created_dirs = missing_agent_ancestors(&path);
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -150,6 +259,15 @@ pub async fn write_file(req: &WriteFileRequest) -> Result<(), GuestOpError> {
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(req.mode)).await?;
     }
+    #[cfg(unix)]
+    if is_euid_root() && is_agent_owned_path(&path) {
+        for dir in created_dirs {
+            std::os::unix::fs::chown(&dir, Some(AGENT_UID), Some(AGENT_GID))?;
+        }
+        std::os::unix::fs::chown(&path, Some(AGENT_UID), Some(AGENT_GID))?;
+    }
+    #[cfg(not(unix))]
+    let _ = created_dirs;
     Ok(())
 }
 
@@ -383,5 +501,83 @@ mod tests {
         .await
         .expect("delete");
         assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn noisy_stdout_exceeding_cap_drains_without_sigpipe() {
+        // Writes 9 MiB (> 8 MiB MAX_EXEC_OUTPUT_BYTES). Dropping the pipe early kills `dd` with SIGPIPE.
+        let out = run_exec(&ExecRequest {
+            session_id: "s".to_owned(),
+            argv: vec![
+                "/bin/dd".to_owned(),
+                "if=/dev/zero".to_owned(),
+                "bs=65536".to_owned(),
+                "count=144".to_owned(),
+                "status=none".to_owned(),
+            ],
+            env: Vec::new(),
+            cwd: String::new(),
+            timeout_ms: 10_000,
+        })
+        .await
+        .expect("exec noisy dd");
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, 0, "noisy command must not die with SIGPIPE");
+        assert_eq!(out.stdout.len(), MAX_EXEC_OUTPUT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn timeout_with_grandchild_holding_stdout_does_not_hang_run_exec() {
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_exec(&ExecRequest {
+                session_id: "s".to_owned(),
+                argv: vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf partial-out; (sleep 30) & sleep 30".to_owned(),
+                ],
+                env: Vec::new(),
+                cwd: String::new(),
+                timeout_ms: 200,
+            }),
+        )
+        .await
+        .expect("run_exec must not hang waiting on grandchild pipe")
+        .expect("exec result");
+        assert!(res.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(res.stdout, b"partial-out");
+    }
+
+    #[test]
+    fn agent_uid_selection_and_workspace_ownership_bounds() {
+        let base_req = ExecRequest {
+            session_id: "s".to_owned(),
+            argv: vec!["cargo".to_owned(), "build".to_owned()],
+            env: Vec::new(),
+            cwd: "/workspace/app".to_owned(),
+            timeout_ms: 0,
+        };
+        assert!(should_run_as_agent_user(&base_req, true, true));
+        assert!(!should_run_as_agent_user(&base_req, false, true));
+        assert!(!should_run_as_agent_user(&base_req, true, false));
+
+        let mut root_cwd = base_req.clone();
+        root_cwd.cwd = "/root".to_owned();
+        assert!(!should_run_as_agent_user(&root_cwd, true, true));
+
+        let mut root_env = base_req;
+        root_env.env.push(kevin_proto::v1::EnvVar {
+            key: "USER".to_owned(),
+            value: "root".to_owned(),
+        });
+        assert!(!should_run_as_agent_user(&root_env, true, true));
+
+        assert!(is_agent_owned_path(Path::new("/workspace/src/lib.rs")));
+        assert!(is_agent_owned_path(Path::new("/home/agent/.npm/cache")));
+        assert!(!is_agent_owned_path(Path::new("/etc/hosts")));
+        assert!(!is_agent_owned_path(Path::new("/tmp/scratch")));
     }
 }

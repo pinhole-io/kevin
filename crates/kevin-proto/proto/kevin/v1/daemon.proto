@@ -423,6 +423,7 @@ message LiveViewInfo {
   string ws_url = 2;
   bool interactive = 3;
   google.protobuf.Timestamp expires_at = 4;
+  string view_url = 5;
 }
 
 message RevokeLiveViewRequest {

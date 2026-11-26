@@ -76,13 +76,15 @@ pub struct MockServer {
 impl MockServer {
     /// Starts a mock daemon on a temporary Unix socket and returns a connected [`Client`].
     pub async fn start() -> Self {
-        let tmpdir = tempfile::tempdir().expect("tempdir for mock kevin socket");
+        let tmpdir = tempfile::tempdir()
+            .unwrap_or_else(|e| panic!("tempdir for mock kevin socket failed: {e}"));
         let socket_path = tmpdir.path().join("kevin.sock");
         let state = Arc::new(Mutex::new(MockState::default()));
         let service = MockDaemon { state };
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let listener = UnixListener::bind(&socket_path).expect("bind mock kevin socket");
+        let listener = UnixListener::bind(&socket_path)
+            .unwrap_or_else(|e| panic!("bind mock kevin socket failed: {e}"));
         let incoming = UnixListenerStream::new(listener);
         tokio::spawn(async move {
             let _ = Server::builder()
@@ -321,6 +323,11 @@ impl KevinDaemon for MockDaemon {
             .sessions
             .get_mut(&req.session_id)
             .ok_or_else(|| Status::not_found("session not found"))?;
+        if !sess.info.profile_id.is_empty() {
+            return Err(Status::failed_precondition(
+                "cannot snapshot a session with an attached persistent profile",
+            ));
+        }
         let snap_id = SnapshotId::generate().as_str().to_owned();
         let snap = MockSnapshot {
             image: sess.info.image.clone(),
@@ -705,6 +712,7 @@ impl KevinDaemon for MockDaemon {
                 seconds: created.seconds + req.ttl_secs as i64,
                 nanos: created.nanos,
             }),
+            view_url: format!("http://127.0.0.1:6080/view/{}?token=mock", req.session_id),
         }))
     }
 

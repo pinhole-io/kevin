@@ -105,13 +105,17 @@ impl FirecrackerVmm {
         layout: &ChrootLayout,
     ) -> Result<u32, VmmError> {
         if self.bare {
-            return self.spawn_bare_vmm(layout).await;
+            return self.spawn_bare_vmm(layout, netns_path).await;
         }
         self.spawn_jailed_vmm(vm_id, uid, gid, vcpus, memory_mib, netns_path, layout)
             .await
     }
 
-    async fn spawn_bare_vmm(&self, layout: &ChrootLayout) -> Result<u32, VmmError> {
+    async fn spawn_bare_vmm(
+        &self,
+        layout: &ChrootLayout,
+        netns_path: Option<&Path>,
+    ) -> Result<u32, VmmError> {
         if let Some(parent) = layout.api_socket.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -131,21 +135,43 @@ impl FirecrackerVmm {
                 sock_display.len()
             )));
         }
+        let ns_file = match netns_path {
+            Some(ns_path) => {
+                Some(std::fs::File::open(ns_path).map_err(|err| VmmError::io(ns_path, err))?)
+            }
+            None => None,
+        };
         // Working directory is the VM root. Golden snapshots store drive paths
         // relative to this directory (`rootfs.ext4`, `overlay.ext4`), so each
         // restore opens its own copy. User namespaces are blocked on this host
         // (`apparmor_restrict_unprivileged_userns`), so a mount namespace cannot
         // remap absolute paths. Firecracker 1.16 `vsock_override` remaps the socket.
-        let child = Command::new(&self.config.firecracker_bin)
-            .arg("--api-sock")
+        let mut cmd = Command::new(&self.config.firecracker_bin);
+        cmd.arg("--api-sock")
             .arg(&layout.api_socket)
             .current_dir(&layout.root_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(false)
+            .kill_on_drop(false);
+        #[cfg(target_os = "linux")]
+        if let Some(ref file) = ns_file {
+            use std::os::fd::AsRawFd;
+            let ns_fd = file.as_raw_fd();
+            // SAFETY: `setns` is async-signal-safe and switches only the forked child into the VM netns.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setns(ns_fd, libc::CLONE_NEWNET) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = cmd
             .spawn()
             .map_err(|err| VmmError::io(&self.config.firecracker_bin, err))?;
+        drop(ns_file);
         let pid = child
             .id()
             .ok_or_else(|| VmmError::Process("firecracker spawn returned no pid".to_owned()))?;
@@ -345,7 +371,7 @@ impl Vmm for FirecrackerVmm {
 
         // Bare / unprivileged hosts often lack a pre-created TAP; skip rather than fail boot.
         let tap_path = Path::new("/sys/class/net").join(UNIFORM_TAP_NAME);
-        if tap_path.exists() {
+        if should_attach_eth0(spec.netns_path.as_deref(), &tap_path) {
             api.put_json(
                 "/network-interfaces/eth0",
                 &json!({
@@ -597,4 +623,21 @@ fn signal_process(pid: u32, signal: libc::c_int) {
     }
     // SAFETY: Sending SIGTERM/SIGKILL to a known jailed Firecracker child PID.
     let _ = unsafe { libc::kill(pid as libc::pid_t, signal) };
+}
+
+fn should_attach_eth0(netns_path: Option<&Path>, tap_path: &Path) -> bool {
+    netns_path.is_some() || tap_path.exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attaches_eth0_when_vm_netns_is_configured_even_without_host_root_tap0() {
+        let missing_host_tap = Path::new("/nonexistent/sys/class/net/tap0");
+        let vm_netns = Path::new("/var/run/netns/kevin-vm-test");
+        assert!(should_attach_eth0(Some(vm_netns), missing_host_tap));
+        assert!(!should_attach_eth0(None, missing_host_tap));
+    }
 }

@@ -52,18 +52,18 @@ async fn main() -> kevin::Result<()> {
         None => Client::connect_default().await?,
     };
 
-    if args.prefill_pool {
-        if let Err(err) = prefill_pool(&client, &args).await {
-            let _ = drain_pool(&client, &args).await;
-            return Err(err);
-        }
+    if args.prefill_pool
+        && let Err(err) = prefill_pool(&client, &args).await
+    {
+        let _ = drain_pool(&client, &args).await;
+        return Err(err);
     }
 
     let result = spin_run_down(&client, &args).await;
-    if args.prefill_pool {
-        if let Err(err) = drain_pool(&client, &args).await {
-            log_line(&format!("warm pool drain failed: {err}"));
-        }
+    if args.prefill_pool
+        && let Err(err) = drain_pool(&client, &args).await
+    {
+        log_line(&format!("warm pool drain failed: {err}"));
     }
     result
 }

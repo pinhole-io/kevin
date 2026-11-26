@@ -80,6 +80,29 @@ build-coding-image tag="debian-coding:2026.12": build-agent
     fi
     "${args[@]}"
 
+# Build the unified workstation rootfs (Xvnc + Xfce + Chromium + git/Python/Node/Go/Rust).
+# Reuses the desktop kernel when that image is already on disk.
+build-workstation-image tag="debian-workstation:2026.12": build-agent
+    #!/usr/bin/env bash
+    set -euo pipefail
+    data="{{data_dir}}"
+    mkdir -p "${data}/images"
+    browser_kernel="${data}/images/debian-xfce-chromium__2026.12/vmlinux"
+    args=(
+        cargo run --release -p kevin-image -- build
+        --dockerfile images/debian-workstation/Dockerfile
+        --tag "{{tag}}"
+        --variant workstation
+        --agent-bin "target/{{musl_target}}/release/kevin-agent"
+        --output-dir "${data}/images"
+        --rootfs-size-mib 8192
+        --overlay-size-mib 16384
+    )
+    if [[ -f "${browser_kernel}" ]]; then
+        args+=(--existing-kernel "${browser_kernel}")
+    fi
+    "${args[@]}"
+
 # Capture a golden snapshot next to an image that is already built.
 golden-snapshot tag=image_tag:
     #!/usr/bin/env bash

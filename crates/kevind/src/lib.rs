@@ -12,13 +12,17 @@ pub mod network;
 pub mod observability;
 pub mod pool;
 pub mod profiles;
+mod rfb;
 pub mod server;
 pub mod sessions;
 pub mod store;
+mod viewer;
 pub mod vsock_client;
 
 pub use artifacts::{ArtifactStore, LocalArtifactStore};
-pub use gateway::{GatewayState, ViewTokenStore, is_rfb_input_message, start_gateway};
+pub use gateway::{
+    GatewayState, RfbClientFilter, ViewTokenStore, is_rfb_input_message, start_gateway,
+};
 pub use images::ImageCatalog;
 pub use network::{UpstreamProxy, VmNetns, is_blocked_destination, render_nftables_ruleset};
 pub use observability::MetricsRegistry;
