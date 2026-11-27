@@ -54,7 +54,14 @@ struct Cli {
     bare_vmm: bool,
 
     /// Create real Linux network namespaces (`ip netns`). Requires root.
-    #[arg(long, default_value_t = false)]
+    ///
+    /// Default: on when the process is root.
+    #[arg(
+        long,
+        env = "KEVIN_REAL_NETNS",
+        default_value_t = is_running_as_root(),
+        action = clap::ArgAction::Set
+    )]
     real_netns: bool,
 
     /// Path to the `firecracker` binary (default: search `$PATH`, then `~/.local/bin`).
@@ -224,6 +231,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        if is_running_as_root()
+            && let Some((uid, gid)) = sudo_owner_ids()
+        {
+            let _ = std::os::unix::fs::chown(&socket_path, Some(uid), Some(gid));
+            if let Some(parent) = socket_path.parent() {
+                let _ = std::os::unix::fs::chown(parent, Some(uid), Some(gid));
+            }
+        }
         let _ =
             tokio::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660)).await;
     }
@@ -286,6 +301,12 @@ fn default_jailer_gid() -> u32 {
     }
 }
 
+fn sudo_owner_ids() -> Option<(u32, u32)> {
+    let uid = std::env::var("SUDO_UID").ok()?.parse::<u32>().ok()?;
+    let gid = std::env::var("SUDO_GID").ok()?.parse::<u32>().ok()?;
+    (uid != 0).then_some((uid, gid))
+}
+
 fn which_bin(name: &str) -> PathBuf {
     let mut search = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
@@ -298,6 +319,12 @@ fn which_bin(name: &str) -> PathBuf {
     // cargo/just often inherit a PATH without ~/.local/bin; always probe it.
     if let Some(home) = std::env::var_os("HOME") {
         search.push(PathBuf::from(home).join(".local/bin"));
+    }
+    if let Ok(user) = std::env::var("SUDO_USER")
+        && !user.is_empty()
+        && !user.contains('/')
+    {
+        search.push(PathBuf::from("/home").join(user).join(".local/bin"));
     }
     search.push(PathBuf::from("/usr/local/bin"));
     search.push(PathBuf::from("/usr/bin"));

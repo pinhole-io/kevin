@@ -504,6 +504,7 @@ mod tests {
             api_socket: tmp.path().join("api.sock"),
             vsock_socket: tmp.path().join("vsock.sock"),
             snapshotted_vsock_path: None,
+            has_network: false,
             state: VmState::Running,
         };
         let row = SessionRow {

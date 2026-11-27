@@ -584,6 +584,11 @@ impl SessionManager {
             )
             .await;
 
+        let elapsed_ms = timer.elapsed_ms();
+        let has_network = handle.has_network;
+        let netns_name = netns.name.clone();
+        let vm_id = handle.vm_id.clone();
+
         self.live.lock().await.insert(
             session_id.as_str().to_owned(),
             LiveSession {
@@ -602,6 +607,16 @@ impl SessionManager {
         );
         self.metrics.inc_sessions_created();
         self.refresh_active_metric().await;
+        tracing::info!(
+            session_id = %session_id,
+            vm_id = %vm_id,
+            image = %image,
+            has_network,
+            netns = %netns_name,
+            from_warm_pool,
+            elapsed_ms,
+            "kevind session created"
+        );
         Ok(info)
     }
 
@@ -624,12 +639,16 @@ impl SessionManager {
         let _ = getrandom::fill(&mut mac_seed);
 
         // A profile session can restore the golden snapshot when that snapshot
-        // includes an unmounted `/dev/vdc` slot. Older snapshots without a
-        // profile drive fall back to a cold boot.
+        // includes an unmounted `/dev/vdc` slot. When real networking is
+        // enabled, skip snapshots captured without `eth0` so cold boot attaches
+        // the TAP device.
         let golden = paths
             .golden_snapshot
             .as_ref()
-            .filter(|snap| profile_image_path.is_none() || snap.has_profile_drive)
+            .filter(|snap| {
+                (profile_image_path.is_none() || snap.has_profile_drive)
+                    && (!netns.real || snap.has_network)
+            })
             .cloned();
         let boot_res = if let Some(golden) = golden {
             let restore_profile = if profile_image_path.is_some() {
@@ -798,6 +817,7 @@ impl SessionManager {
         self.metrics.inc_sessions_terminated();
         self.metrics.clear_vm_usage(session_id).await;
         self.refresh_active_metric().await;
+        tracing::info!(session_id = %session_id, "kevind session terminated");
 
         if let Ok(sid) = SessionId::parse(session_id) {
             let _ = self

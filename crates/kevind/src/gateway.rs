@@ -422,6 +422,9 @@ async fn fetch_guest_cdp_version(vsock_socket: &FsPath) -> Result<serde_json::Va
                         break Err("guest /json/version exceeded 256 KiB".to_owned());
                     }
                     raw.extend_from_slice(&chunk[..n]);
+                    if http_response_complete(&raw)? {
+                        break Ok(());
+                    }
                 }
                 Err(e) => break Err(format!("guest /json/version read failed: {e}")),
             }
@@ -447,21 +450,60 @@ async fn fetch_guest_cdp_version(vsock_socket: &FsPath) -> Result<serde_json::Va
         ));
     }
 
-    let is_chunked = head.lines().skip(1).any(|line| {
-        line.split_once(':').is_some_and(|(k, v)| {
-            k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-        })
-    });
+    let is_chunked = is_chunked_encoding(&head);
     let raw_body = &raw[header_end + 4..];
     let decoded_body = if is_chunked {
         decode_http_chunked(raw_body)?
+    } else if let Some(content_len) = parse_content_length(&head)? {
+        if raw_body.len() < content_len {
+            return Err("truncated HTTP body from guest /json/version".to_owned());
+        }
+        raw_body[..content_len].to_vec()
     } else {
         raw_body.to_vec()
     };
 
     serde_json::from_slice(&decoded_body)
         .map_err(|e| format!("invalid JSON from guest /json/version: {e}"))
+}
+
+fn is_chunked_encoding(head: &str) -> bool {
+    head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+fn parse_content_length(head: &str) -> Result<Option<usize>, String> {
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            let len = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| "invalid Content-Length header from guest /json/version".to_owned())?;
+            return Ok(Some(len));
+        }
+    }
+    Ok(None)
+}
+
+fn http_response_complete(raw: &[u8]) -> Result<bool, String> {
+    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(false);
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let body = &raw[header_end + 4..];
+    if is_chunked_encoding(&head) {
+        return Ok(decode_http_chunked(body).is_ok());
+    }
+    if let Some(content_len) = parse_content_length(&head)? {
+        return Ok(body.len() >= content_len);
+    }
+    Ok(false)
 }
 
 fn decode_http_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
@@ -505,7 +547,7 @@ async fn handle_cdp_version(
     let mut version_json = match fetch_guest_cdp_version(&route.vsock_socket).await {
         Ok(v) => v,
         Err(err) => {
-            debug!(session_id, error = %err, "failed to fetch guest /json/version");
+            warn!(session_id, error = %err, "failed to fetch guest /json/version");
             return (StatusCode::BAD_GATEWAY, err).into_response();
         }
     };
@@ -537,7 +579,7 @@ async fn bridge_cdp_ws(socket: WebSocket, vsock_socket: PathBuf) {
     let version = match fetch_guest_cdp_version(&vsock_socket).await {
         Ok(v) => v,
         Err(err) => {
-            debug!(error = %err, "CDP WS bridge could not discover guest /json/version");
+            warn!(error = %err, "CDP WS bridge could not discover guest /json/version");
             return;
         }
     };
@@ -551,14 +593,17 @@ async fn bridge_cdp_ws(socket: WebSocket, vsock_socket: PathBuf) {
 
     // 2. Open vsock connection 2 and perform RFC 6455 upgrade against guest Chromium.
     let rpc = VsockRpcClient::new(vsock_socket);
-    let Ok(vsock_stream) = rpc.connect_cdp().await else {
-        debug!("failed to open guest CDP vsock stream for WebSocket upgrade");
-        return;
+    let vsock_stream = match rpc.connect_cdp().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            warn!(error = %err, "failed to open guest CDP vsock stream for WebSocket upgrade");
+            return;
+        }
     };
 
     let target_uri = format!("ws://127.0.0.1:9222{guest_path}");
     let Ok(mut req) = target_uri.into_client_request() else {
-        debug!("invalid guest CDP WebSocket URI");
+        warn!("invalid guest CDP WebSocket URI");
         return;
     };
     req.headers_mut()
@@ -569,12 +614,14 @@ async fn bridge_cdp_ws(socket: WebSocket, vsock_socket: PathBuf) {
         .max_message_size(Some(MAX_CDP_WS_BYTES))
         .max_frame_size(Some(MAX_CDP_WS_BYTES));
 
-    let Ok((guest_ws, _)) =
-        tokio_tungstenite::client_async_with_config(req, vsock_stream, Some(ws_cfg)).await
-    else {
-        debug!("guest Chromium rejected CDP WebSocket upgrade");
-        return;
-    };
+    let (guest_ws, _) =
+        match tokio_tungstenite::client_async_with_config(req, vsock_stream, Some(ws_cfg)).await {
+            Ok(ws) => ws,
+            Err(err) => {
+                warn!(error = %err, "guest Chromium rejected CDP WebSocket upgrade");
+                return;
+            }
+        };
 
     let (mut guest_tx, mut guest_rx) = guest_ws.split();
     let (mut host_tx, mut host_rx) = socket.split();
@@ -917,6 +964,45 @@ mod tests {
 
         let _ = cdp_ws.close(None).await;
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn cdp_version_returns_without_waiting_for_eof_on_keep_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let vsock_path = tmp.path().join("vsock-keepalive.sock");
+        let listener = tokio::net::UnixListener::bind(&vsock_path).expect("bind vsock");
+
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut line = [0_u8; 13];
+            if stream.read_exact(&mut line).await.is_err() {
+                return;
+            }
+            assert_eq!(&line, b"CONNECT 5001\n");
+            let _ = stream.write_all(b"OK 5001\n").await;
+            let mut req_buf = [0_u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let body = r#"{"Browser":"Chrome/136.0","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/keepalive-id"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            // Hold the connection open like Chromium's DevTools HTTP/1.1 server.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let version =
+            tokio::time::timeout(Duration::from_secs(2), fetch_guest_cdp_version(&vsock_path))
+                .await
+                .expect("must not wait for EOF on Content-Length response")
+                .expect("parsed version JSON");
+        assert_eq!(
+            version["webSocketDebuggerUrl"],
+            "ws://127.0.0.1:9222/devtools/browser/keepalive-id"
+        );
     }
 
     #[tokio::test]

@@ -371,7 +371,8 @@ impl Vmm for FirecrackerVmm {
 
         // Bare / unprivileged hosts often lack a pre-created TAP; skip rather than fail boot.
         let tap_path = Path::new("/sys/class/net").join(UNIFORM_TAP_NAME);
-        if should_attach_eth0(spec.netns_path.as_deref(), &tap_path) {
+        let has_network = should_attach_eth0(spec.netns_path.as_deref(), &tap_path);
+        if has_network {
             api.put_json(
                 "/network-interfaces/eth0",
                 &json!({
@@ -407,6 +408,7 @@ impl Vmm for FirecrackerVmm {
             chroot_root: layout.root_dir,
             api_socket: layout.api_socket,
             snapshotted_vsock_path: self.bare.then(|| layout.vsock_socket.clone()),
+            has_network,
             vsock_socket: layout.vsock_socket,
             state: VmState::Running,
         })
@@ -481,6 +483,7 @@ impl Vmm for FirecrackerVmm {
             api_socket: layout.api_socket,
             vsock_socket: layout.vsock_socket,
             snapshotted_vsock_path: spec.snapshot.vsock_uds_path.clone(),
+            has_network: spec.snapshot.has_network,
             state: VmState::Running,
         })
     }
@@ -545,6 +548,7 @@ impl Vmm for FirecrackerVmm {
             snapshot_type: kind,
             vsock_uds_path: handle.snapshotted_vsock_path.clone(),
             has_profile_drive: handle.chroot_root.join(CHROOT_PROFILE_NAME).is_file(),
+            has_network: handle.has_network,
         })
     }
 

@@ -39,7 +39,7 @@ build-image tag=image_tag: build-agent
         --agent-bin "target/{{musl_target}}/release/kevin-agent" \
         --output-dir "${data}/images"
 
-# Start kevind locally in development mode over XDG_RUNTIME_DIR or KEVIN_SOCKET.
+# Start kevind locally in development mode over XDG_RUNTIME_DIR or KEVIN_SOCKET (offline VMs, no sudo).
 up:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -48,6 +48,22 @@ up:
     mkdir -p "$(dirname "${sock}")" "${data}/images"
     chmod 0700 "$(dirname "${sock}")"
     cargo run -p kevind -- --socket "${sock}" --data-dir "${data}"
+
+# Start kevind with isolated per-VM netns + TAP + fail-closed nftables egress (requires sudo).
+up-net:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    sock="${KEVIN_SOCKET:-{{socket}}}"
+    data="${KEVIN_DATA_DIR:-{{data_dir}}}"
+    mkdir -p "$(dirname "${sock}")" "${data}/images"
+    chmod 0700 "$(dirname "${sock}")"
+    cargo build -p kevind
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+        kevind_bin="${CARGO_TARGET_DIR}/debug/kevind"
+    else
+        kevind_bin="${PWD}/target/debug/kevind"
+    fi
+    sudo "${kevind_bin}" --bare-vmm=true --real-netns=true --socket "${sock}" --data-dir "${data}"
 
 # Run KVM hardware integration tests (requires /dev/kvm, firecracker, jailer, root).
 test-kvm:

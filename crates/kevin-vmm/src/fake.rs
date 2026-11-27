@@ -65,6 +65,7 @@ impl Vmm for FakeVmm {
             snapshotted_vsock_path: spec
                 .for_golden_snapshot
                 .then(|| chroot_root.join("vsock.sock")),
+            has_network: spec.netns_path.is_some(),
             chroot_root,
             state: VmState::Running,
         };
@@ -93,6 +94,7 @@ impl Vmm for FakeVmm {
             api_socket: chroot_root.join("firecracker.socket"),
             vsock_socket: chroot_root.join("vsock.sock"),
             snapshotted_vsock_path: spec.snapshot.vsock_uds_path.clone(),
+            has_network: spec.snapshot.has_network,
             chroot_root,
             state: VmState::Running,
         };
@@ -141,6 +143,7 @@ impl Vmm for FakeVmm {
                 .chroot_root
                 .join(crate::types::CHROOT_PROFILE_NAME)
                 .is_file(),
+            has_network: handle.has_network,
         })
     }
 

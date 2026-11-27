@@ -196,29 +196,40 @@ impl Action {
 
         match action_name {
             "scroll" => {
-                let coordinate = parse_coord(input.get("coordinate"))?;
-                if input.get("delta_x").is_some() || input.get("delta_y").is_some() {
-                    let delta_x = input
-                        .get("delta_x")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .clamp(-1000, 1000) as i32;
-                    let delta_y = input
-                        .get("delta_y")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .clamp(-1000, 1000) as i32;
+                let coordinate = parse_coord_or_xy(input)?;
+                if input.get("delta_x").is_some()
+                    || input.get("delta_y").is_some()
+                    || input.get("scroll_x").is_some()
+                    || input.get("scroll_y").is_some()
+                {
+                    let (raw_x, x_is_pixels) = if let Some(v) = input.get("scroll_x") {
+                        (v.as_i64().unwrap_or(0), true)
+                    } else {
+                        (
+                            input.get("delta_x").and_then(Value::as_i64).unwrap_or(0),
+                            false,
+                        )
+                    };
+                    let (raw_y, y_is_pixels) = if let Some(v) = input.get("scroll_y") {
+                        (v.as_i64().unwrap_or(0), true)
+                    } else {
+                        (
+                            input.get("delta_y").and_then(Value::as_i64).unwrap_or(0),
+                            false,
+                        )
+                    };
                     return Ok(Self::Scroll {
                         coordinate,
-                        delta_x,
-                        delta_y,
+                        delta_x: normalize_scroll_ticks(raw_x, x_is_pixels),
+                        delta_y: normalize_scroll_ticks(raw_y, y_is_pixels),
                     });
                 }
                 let amount = input
                     .get("scroll_amount")
                     .and_then(Value::as_i64)
                     .unwrap_or(3)
-                    .clamp(1, 100) as i32;
+                    .clamp(1, i64::from(MAX_SCROLL_TICKS_PER_ACTION))
+                    as i32;
                 let direction = input
                     .get("scroll_direction")
                     .and_then(Value::as_str)
@@ -241,6 +252,43 @@ impl Action {
                     delta_x,
                     delta_y,
                 })
+            }
+            "key" | "keypress" => {
+                if let Some(text) = input
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(Self::key(text));
+                }
+                if let Some(key) = input
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(Self::key(normalize_openai_key(key)));
+                }
+                if let Some(keys) = input.get("keys").and_then(Value::as_array) {
+                    let mut parts = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        let s = key.as_str().ok_or_else(|| {
+                            Error::new(
+                                ErrorCode::InvalidArgument,
+                                "computer-use 'keys' entries must be strings",
+                                false,
+                            )
+                        })?;
+                        parts.push(normalize_openai_key(s));
+                    }
+                    if !parts.is_empty() {
+                        return Ok(Self::key(parts.join("+")));
+                    }
+                }
+                Err(Error::new(
+                    ErrorCode::InvalidArgument,
+                    "action 'key' requires non-empty 'text', 'key', or 'keys'",
+                    false,
+                ))
             }
             "wait" => {
                 let duration_ms = if let Some(ms) = input.get("duration_ms").and_then(Value::as_u64)
@@ -325,19 +373,15 @@ impl Action {
                 ))
             }
             "scroll" => {
-                let x = parse_u32(input, "x")?;
-                let y = parse_u32(input, "y")?;
-                let dx = input
-                    .get("scroll_x")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    .clamp(-1000, 1000) as i32;
-                let dy = input
-                    .get("scroll_y")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-                    .clamp(-1000, 1000) as i32;
-                Ok(Self::scroll(x, y, dx, dy))
+                let [x, y] = parse_coord_or_xy(input)?;
+                let raw_x = input.get("scroll_x").and_then(Value::as_i64).unwrap_or(0);
+                let raw_y = input.get("scroll_y").and_then(Value::as_i64).unwrap_or(0);
+                Ok(Self::scroll(
+                    x,
+                    y,
+                    normalize_scroll_ticks(raw_x, true),
+                    normalize_scroll_ticks(raw_y, true),
+                ))
             }
             "type" => {
                 let text = input.get("text").and_then(Value::as_str).ok_or_else(|| {
@@ -455,6 +499,43 @@ fn click_action(
     })
 }
 
+/// Caps each scroll action to at most 6 X11 mouse-wheel notches (~600 px) so a single
+/// scroll call never jumps past an entire page before the model inspects the next screenshot.
+const MAX_SCROLL_TICKS_PER_ACTION: i32 = 6;
+const PIXELS_PER_SCROLL_TICK: i64 = 100;
+const PIXEL_HEURISTIC_THRESHOLD: i64 = 20;
+
+fn normalize_scroll_ticks(raw: i64, always_pixels: bool) -> i32 {
+    if raw == 0 {
+        return 0;
+    }
+    let ticks = if always_pixels || raw.abs() > PIXEL_HEURISTIC_THRESHOLD {
+        let magnitude = (raw.abs() + PIXELS_PER_SCROLL_TICK / 2) / PIXELS_PER_SCROLL_TICK;
+        let magnitude = magnitude.max(1);
+        if raw.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
+    } else {
+        raw
+    };
+    ticks.clamp(
+        -i64::from(MAX_SCROLL_TICKS_PER_ACTION),
+        i64::from(MAX_SCROLL_TICKS_PER_ACTION),
+    ) as i32
+}
+
+fn parse_coord_or_xy(input: &Value) -> Result<[u32; 2]> {
+    if input.get("coordinate").is_some() {
+        return parse_coord(input.get("coordinate"));
+    }
+    if input.get("x").is_some() && input.get("y").is_some() {
+        return Ok([parse_u32(input, "x")?, parse_u32(input, "y")?]);
+    }
+    parse_coord(None)
+}
+
 fn parse_coord(value: Option<&Value>) -> Result<[u32; 2]> {
     let arr = value.and_then(Value::as_array).ok_or_else(|| {
         Error::new(
@@ -540,6 +621,30 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_key_accepts_text_key_and_keys() {
+        let from_text = Action::from_anthropic_tool_input(&json!({
+            "action": "key",
+            "text": "Return"
+        }))
+        .expect("parse text");
+        assert_eq!(from_text, Action::key("Return"));
+
+        let from_key = Action::from_anthropic_tool_input(&json!({
+            "action": "key",
+            "key": "Enter"
+        }))
+        .expect("parse key");
+        assert_eq!(from_key, Action::key("Return"));
+
+        let from_keys = Action::from_anthropic_tool_input(&json!({
+            "action": "key",
+            "keys": ["Control", "l"]
+        }))
+        .expect("parse keys");
+        assert_eq!(from_keys, Action::key("ctrl+l"));
+    }
+
+    #[test]
     fn openai_computer_call_maps_keypress_and_drag() {
         let keys = Action::from_openai_computer_call(&json!({
             "type": "keypress",
@@ -554,5 +659,51 @@ mod tests {
         }))
         .expect("parse drag");
         assert_eq!(drag, Action::drag(10, 20, 100, 200));
+    }
+
+    #[test]
+    fn scroll_converts_pixels_and_caps_step_size() {
+        let openai_px = Action::from_openai_computer_call(&json!({
+            "type": "scroll",
+            "x": 640,
+            "y": 400,
+            "scroll_x": 0,
+            "scroll_y": 300
+        }))
+        .expect("parse openai scroll");
+        assert_eq!(openai_px, Action::scroll(640, 400, 0, 3));
+
+        let openai_huge = Action::from_openai_computer_call(&json!({
+            "type": "scroll",
+            "x": 640,
+            "y": 400,
+            "scroll_y": 2000
+        }))
+        .expect("parse huge openai scroll");
+        assert_eq!(
+            openai_huge,
+            Action::scroll(640, 400, 0, MAX_SCROLL_TICKS_PER_ACTION)
+        );
+
+        let mixed_xy_px = Action::from_anthropic_tool_input(&json!({
+            "action": "scroll",
+            "x": 700,
+            "y": 700,
+            "delta_y": 400
+        }))
+        .expect("parse anthropic scroll with x/y and pixel delta");
+        assert_eq!(mixed_xy_px, Action::scroll(700, 700, 0, 4));
+
+        let anthropic_capped = Action::from_anthropic_tool_input(&json!({
+            "action": "scroll",
+            "coordinate": [500, 300],
+            "scroll_direction": "down",
+            "scroll_amount": 25
+        }))
+        .expect("parse capped anthropic scroll");
+        assert_eq!(
+            anthropic_capped,
+            Action::scroll(500, 300, 0, MAX_SCROLL_TICKS_PER_ACTION)
+        );
     }
 }

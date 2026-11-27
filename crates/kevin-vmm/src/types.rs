@@ -109,6 +109,11 @@ pub struct SnapshotFiles {
     /// Older snapshots omit the field. Those images have no profile drive.
     #[serde(default)]
     pub has_profile_drive: bool,
+    /// Whether the snapshotted VM had an `eth0` network interface attached.
+    ///
+    /// Older snapshots omit the field and have no `eth0` device.
+    #[serde(default)]
+    pub has_network: bool,
 }
 
 /// Specification for restoring or forking a VM from [`SnapshotFiles`].
@@ -155,6 +160,9 @@ pub struct VmHandle {
     /// before this field existed.
     #[serde(default)]
     pub snapshotted_vsock_path: Option<PathBuf>,
+    /// Whether this VM has an `eth0` network interface attached.
+    #[serde(default)]
+    pub has_network: bool,
     /// Current VM execution state.
     pub state: VmState,
 }

@@ -329,7 +329,11 @@ impl WarmPool {
         let mut mac_seed = [0_u8; 4];
         let _ = getrandom::fill(&mut mac_seed);
 
-        let restored = if let Some(golden) = &cfg.golden_snapshot {
+        let restored = if let Some(golden) = cfg
+            .golden_snapshot
+            .as_ref()
+            .filter(|snap| !netns.real || snap.has_network)
+        {
             match self
                 .vmm
                 .restore(&RestoreSpec {
