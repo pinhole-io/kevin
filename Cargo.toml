@@ -13,8 +13,7 @@ resolver = "2"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.94"
-publish = false
+rust-version = "1.100"
 
 [workspace.dependencies]
 async-trait = "0.1"
@@ -29,12 +28,9 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-kevin = { path = "crates/kevin" }
-kevin-agent = { path = "crates/kevin-agent" }
 kevin-image = { path = "crates/kevin-image" }
 kevin-proto = { path = "crates/kevin-proto" }
 kevin-vmm = { path = "crates/kevin-vmm" }
-kevind = { path = "crates/kevind" }
 libc = "0.2"
 prost = "0.14"
 prost-types = "0.14"
