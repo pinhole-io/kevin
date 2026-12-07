@@ -3,7 +3,7 @@
 //! zero-npm `/view/{session_id}` HTML5 Canvas viewer, and Prometheus `/metrics` (`OB-4`).
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -115,17 +115,9 @@ impl ViewTokenStore {
 
     /// Validates `raw_secret` against active non-expired tokens for `session_id` in constant time.
     pub async fn validate(&self, session_id: &str, raw_secret: &str) -> Option<StoredViewToken> {
-        let now = Instant::now();
         let candidate: [u8; 32] = Sha256::digest(raw_secret.as_bytes()).into();
         let mut tokens = self.tokens.lock().await;
-        tokens.retain(|_, tok| {
-            if tok.expires_at <= now {
-                tok.cancel.cancel();
-                false
-            } else {
-                true
-            }
-        });
+        retain_unexpired(&mut tokens);
 
         for tok in tokens.values() {
             if tok.session_id.as_str() == session_id
@@ -135,6 +127,18 @@ impl ViewTokenStore {
             }
         }
         None
+    }
+
+    /// Returns true when `raw_secret` matches any active token.
+    ///
+    /// `/metrics` is host-wide. A live-view token or a CDP token is enough.
+    pub async fn validate_any(&self, raw_secret: &str) -> bool {
+        let candidate: [u8; 32] = Sha256::digest(raw_secret.as_bytes()).into();
+        let mut tokens = self.tokens.lock().await;
+        retain_unexpired(&mut tokens);
+        tokens
+            .values()
+            .any(|tok| bool::from(tok.secret_digest.ct_eq(&candidate)))
     }
 
     /// Revokes one token by ID and cancels any active WebSocket using it.
@@ -197,19 +201,27 @@ impl GatewayState {
     }
 
     /// Formats the host-reachable CDP WebSocket URL for `session_id`.
+    ///
+    /// `raw_secret` is a live-view token. The gateway rejects the socket without it.
     #[must_use]
-    pub fn cdp_ws_url(&self, session_id: &SessionId) -> String {
+    pub fn cdp_ws_url(&self, session_id: &SessionId, raw_secret: &str) -> String {
         format!(
-            "ws://{}/cdp/{}/devtools/browser",
+            "ws://{}/cdp/{}/devtools/browser?token={raw_secret}",
             self.bind_addr,
             session_id.as_str()
         )
     }
 
-    /// Formats the host-reachable CDP HTTP base URL for `session_id`.
+    /// Formats the host-reachable CDP `/json/version` URL for `session_id`.
+    ///
+    /// `raw_secret` is a live-view token. The gateway rejects the request without it.
     #[must_use]
-    pub fn cdp_http_url(&self, session_id: &SessionId) -> String {
-        format!("http://{}/cdp/{}", self.bind_addr, session_id.as_str())
+    pub fn cdp_http_url(&self, session_id: &SessionId, raw_secret: &str) -> String {
+        format!(
+            "http://{}/cdp/{}/json/version?token={raw_secret}",
+            self.bind_addr,
+            session_id.as_str()
+        )
     }
 
     /// Formats the noVNC-compatible live-view WebSocket URL for an issued token.
@@ -241,6 +253,12 @@ pub async fn start_gateway(
     metrics: Arc<MetricsRegistry>,
     cancel: CancellationToken,
 ) -> Result<GatewayState, std::io::Error> {
+    if !gateway_bind_allowed(addr) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "gateway bind must be 127.0.0.1 or ::1",
+        ));
+    }
     let listener = TcpListener::bind(addr).await?;
     let bind_addr = listener.local_addr()?;
     let state = GatewayState {
@@ -277,7 +295,16 @@ struct OptionalTokenQuery {
     token: Option<String>,
 }
 
-async fn handle_metrics(State(state): State<GatewayState>) -> impl IntoResponse {
+async fn handle_metrics(
+    Query(query): Query<OptionalTokenQuery>,
+    State(state): State<GatewayState>,
+) -> Response {
+    let Some(raw_token) = query.token.as_deref() else {
+        return (StatusCode::UNAUTHORIZED, "missing view token").into_response();
+    };
+    if !state.tokens.validate_any(raw_token).await {
+        return (StatusCode::UNAUTHORIZED, "invalid or expired view token").into_response();
+    }
     (
         StatusCode::OK,
         [(
@@ -286,6 +313,7 @@ async fn handle_metrics(State(state): State<GatewayState>) -> impl IntoResponse 
         )],
         state.metrics.render_prometheus().await,
     )
+        .into_response()
 }
 
 async fn handle_live_view_page(
@@ -535,8 +563,20 @@ fn decode_http_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
 
 async fn handle_cdp_version(
     Path(session_id): Path<String>,
+    Query(query): Query<OptionalTokenQuery>,
     State(state): State<GatewayState>,
 ) -> Response {
+    let Some(raw_token) = query.token.as_deref() else {
+        return (StatusCode::UNAUTHORIZED, "missing view token").into_response();
+    };
+    if state
+        .tokens
+        .validate(&session_id, raw_token)
+        .await
+        .is_none()
+    {
+        return (StatusCode::UNAUTHORIZED, "invalid or expired view token").into_response();
+    }
     let route = state.routes.lock().await.get(&session_id).cloned();
     let Some(route) = route else {
         return (StatusCode::NOT_FOUND, "session not found").into_response();
@@ -554,7 +594,7 @@ async fn handle_cdp_version(
     if let Some(obj) = version_json.as_object_mut() {
         obj.insert(
             "webSocketDebuggerUrl".to_owned(),
-            serde_json::Value::String(state.cdp_ws_url(&sid)),
+            serde_json::Value::String(state.cdp_ws_url(&sid, raw_token)),
         );
     }
     (StatusCode::OK, axum::Json(version_json)).into_response()
@@ -562,19 +602,27 @@ async fn handle_cdp_version(
 
 async fn handle_cdp_ws(
     Path(session_id): Path<String>,
+    Query(query): Query<OptionalTokenQuery>,
     State(state): State<GatewayState>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let Some(raw_token) = query.token.as_deref() else {
+        return (StatusCode::UNAUTHORIZED, "missing view token").into_response();
+    };
+    let Some(token) = state.tokens.validate(&session_id, raw_token).await else {
+        return (StatusCode::UNAUTHORIZED, "invalid or expired view token").into_response();
+    };
     let route = state.routes.lock().await.get(&session_id).cloned();
     let Some(route) = route else {
         return (StatusCode::NOT_FOUND, "session not found").into_response();
     };
+    let token_cancel = token.cancel.clone();
     ws.max_message_size(MAX_CDP_WS_BYTES)
         .max_frame_size(MAX_CDP_WS_BYTES)
-        .on_upgrade(move |socket| bridge_cdp_ws(socket, route.vsock_socket))
+        .on_upgrade(move |socket| bridge_cdp_ws(socket, route.vsock_socket, token_cancel))
 }
 
-async fn bridge_cdp_ws(socket: WebSocket, vsock_socket: PathBuf) {
+async fn bridge_cdp_ws(socket: WebSocket, vsock_socket: PathBuf, token_cancel: CancellationToken) {
     // 1. Discover guest `/devtools/browser/<uuid>` path via vsock connection 1.
     let version = match fetch_guest_cdp_version(&vsock_socket).await {
         Ok(v) => v,
@@ -666,9 +714,31 @@ async fn bridge_cdp_ws(socket: WebSocket, vsock_socket: PathBuf) {
     tokio::select! {
         _ = &mut to_host => {},
         _ = &mut to_guest => {},
+        () = token_cancel.cancelled() => {},
     }
     to_host.abort();
     to_guest.abort();
+}
+
+/// Drops expired tokens and cancels any socket still bound to them.
+fn retain_unexpired(tokens: &mut HashMap<String, StoredViewToken>) {
+    let now = Instant::now();
+    tokens.retain(|_, tok| {
+        if tok.expires_at <= now {
+            tok.cancel.cancel();
+            false
+        } else {
+            true
+        }
+    });
+}
+
+/// The gateway is a TCP listener. Only loopback addresses are allowed.
+fn gateway_bind_allowed(addr: SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => ip == Ipv4Addr::LOCALHOST,
+        IpAddr::V6(ip) => ip == Ipv6Addr::LOCALHOST,
+    }
 }
 
 #[cfg(test)]
@@ -898,10 +968,11 @@ mod tests {
             }
         });
 
+        let tokens = ViewTokenStore::default();
         let cancel = CancellationToken::new();
         let state = start_gateway(
             "127.0.0.1:0".parse().expect("addr"),
-            ViewTokenStore::default(),
+            tokens.clone(),
             Arc::new(MetricsRegistry::default()),
             cancel.clone(),
         )
@@ -909,15 +980,27 @@ mod tests {
         .expect("gateway");
         let sid = SessionId::generate();
         state.register_session(&sid, vsock_path).await;
+        let issued = tokens
+            .issue(sid.clone(), false, Duration::from_secs(60))
+            .await
+            .expect("issue");
+        let token = &issued.raw_secret;
 
-        let (code_no_slash, _, body_a) = http_get_raw(
+        let (missing_code, _, _) = http_get_raw(
             state.bind_addr,
             &format!("/cdp/{}/json/version", sid.as_str()),
         )
         .await;
+        assert_eq!(missing_code, 401);
+
+        let (code_no_slash, _, body_a) = http_get_raw(
+            state.bind_addr,
+            &format!("/cdp/{}/json/version?token={token}", sid.as_str()),
+        )
+        .await;
         let (code_slash, _, body_b) = http_get_raw(
             state.bind_addr,
-            &format!("/cdp/{}/json/version/", sid.as_str()),
+            &format!("/cdp/{}/json/version/?token={token}", sid.as_str()),
         )
         .await;
 
@@ -929,10 +1012,16 @@ mod tests {
         let json_a: serde_json::Value = serde_json::from_slice(&body_a).expect("json a");
         let json_b: serde_json::Value = serde_json::from_slice(&body_b).expect("json b");
         assert_eq!(json_a["User-Agent"], "GuestChromiumTest");
-        assert_eq!(json_a["webSocketDebuggerUrl"], state.cdp_ws_url(&sid));
-        assert_eq!(json_b["webSocketDebuggerUrl"], state.cdp_ws_url(&sid));
+        assert_eq!(
+            json_a["webSocketDebuggerUrl"],
+            state.cdp_ws_url(&sid, token)
+        );
+        assert_eq!(
+            json_b["webSocketDebuggerUrl"],
+            state.cdp_ws_url(&sid, token)
+        );
 
-        let (mut cdp_ws, _) = tokio_tungstenite::connect_async(state.cdp_ws_url(&sid))
+        let (mut cdp_ws, _) = tokio_tungstenite::connect_async(state.cdp_ws_url(&sid, token))
             .await
             .expect("connect cdp ws");
         let cmd = r#"{"id":1,"method":"Browser.getVersion"}"#;
@@ -1213,6 +1302,61 @@ mod tests {
                 .await
                 .is_some()
         );
+        cancel.cancel();
+    }
+
+    #[test]
+    fn gateway_bind_allows_only_localhost() {
+        assert!(gateway_bind_allowed("127.0.0.1:9".parse().expect("addr")));
+        assert!(gateway_bind_allowed("[::1]:9".parse().expect("addr")));
+        assert!(!gateway_bind_allowed("0.0.0.0:9".parse().expect("addr")));
+        assert!(!gateway_bind_allowed("127.0.0.2:9".parse().expect("addr")));
+        assert!(!gateway_bind_allowed("[::]:9".parse().expect("addr")));
+    }
+
+    #[tokio::test]
+    async fn gateway_refuses_non_loopback_and_requires_token_for_metrics() {
+        let started = start_gateway(
+            "0.0.0.0:0".parse().expect("addr"),
+            ViewTokenStore::default(),
+            Arc::new(MetricsRegistry::default()),
+            CancellationToken::new(),
+        )
+        .await;
+        let Err(err) = started else {
+            panic!("non-loopback bind must fail");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let tokens = ViewTokenStore::default();
+        let cancel = CancellationToken::new();
+        let state = start_gateway(
+            "127.0.0.1:0".parse().expect("addr"),
+            tokens.clone(),
+            Arc::new(MetricsRegistry::default()),
+            cancel.clone(),
+        )
+        .await
+        .expect("gateway");
+
+        let (missing_code, _, _) = http_get_raw(state.bind_addr, "/metrics").await;
+        assert_eq!(missing_code, 401);
+        let (bad_code, _, _) = http_get_raw(state.bind_addr, "/metrics?token=nope").await;
+        assert_eq!(bad_code, 401);
+
+        let sid = SessionId::generate();
+        let issued = tokens
+            .issue(sid, false, Duration::from_secs(60))
+            .await
+            .expect("issue");
+        let (ok_code, _, body) = http_get_raw(
+            state.bind_addr,
+            &format!("/metrics?token={}", issued.raw_secret),
+        )
+        .await;
+        assert_eq!(ok_code, 200);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("kevin_sessions_active"));
         cancel.cancel();
     }
 }

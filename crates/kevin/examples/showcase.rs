@@ -123,8 +123,7 @@ async fn browser(client: &Client, args: &Args) -> kevin::Result<()> {
         .run_and_terminate(|session| async move {
             wait_ready(&session).await?;
             let info = session.browser().info().await?;
-            let version_url = format!("{}/json/version", info.cdp_http_url.trim_end_matches('/'));
-            let body = http_get(&version_url)?;
+            let body = http_get(&info.cdp_http_url)?;
             let parsed: serde_json::Value = serde_json::from_str(body_after_headers(&body))
                 .map_err(|err| fail(format!("CDP /json/version is not JSON: {err}")))?;
             if !parsed.is_object() {

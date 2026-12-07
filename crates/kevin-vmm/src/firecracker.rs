@@ -369,9 +369,8 @@ impl Vmm for FirecrackerVmm {
         )
         .await?;
 
-        // Bare / unprivileged hosts often lack a pre-created TAP; skip rather than fail boot.
-        let tap_path = Path::new("/sys/class/net").join(UNIFORM_TAP_NAME);
-        let has_network = should_attach_eth0(spec.netns_path.as_deref(), &tap_path);
+        // Attach eth0 only inside the VM netns. A host tap0 has no nftables rules.
+        let has_network = should_attach_eth0(spec.netns_path.as_deref());
         if has_network {
             api.put_json(
                 "/network-interfaces/eth0",
@@ -629,8 +628,12 @@ fn signal_process(pid: u32, signal: libc::c_int) {
     let _ = unsafe { libc::kill(pid as libc::pid_t, signal) };
 }
 
-fn should_attach_eth0(netns_path: Option<&Path>, tap_path: &Path) -> bool {
-    netns_path.is_some() || tap_path.exists()
+/// Returns true when the guest NIC should attach.
+///
+/// The NIC attaches only when `netns_path` is set. A host `tap0` is not enough:
+/// that device is outside the per-VM filter.
+fn should_attach_eth0(netns_path: Option<&Path>) -> bool {
+    netns_path.is_some()
 }
 
 #[cfg(test)]
@@ -638,10 +641,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn attaches_eth0_when_vm_netns_is_configured_even_without_host_root_tap0() {
-        let missing_host_tap = Path::new("/nonexistent/sys/class/net/tap0");
+    fn attaches_eth0_only_when_vm_netns_is_configured() {
         let vm_netns = Path::new("/var/run/netns/kevin-vm-test");
-        assert!(should_attach_eth0(Some(vm_netns), missing_host_tap));
-        assert!(!should_attach_eth0(None, missing_host_tap));
+        assert!(should_attach_eth0(Some(vm_netns)));
+        assert!(!should_attach_eth0(None));
     }
 }

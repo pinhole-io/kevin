@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kevin_proto::v1::{
     self, ActRequest, ActResponse, BrowserInfo, ClipboardData, CreateLiveViewRequest,
@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::artifacts::{ArtifactStore, LocalArtifactStore, VideoRecorder};
-use crate::gateway::{GatewayState, IssuedViewToken, ViewTokenStore};
+use crate::gateway::{GatewayState, IssuedViewToken, MAX_VIEW_TOKEN_TTL, ViewTokenStore};
 use crate::images::{ImageCatalog, ImageCatalogError};
 use crate::network::{
     HOST_TAP_IP, ProxyForwarderHandle, TRANSPARENT_DNS_PORT, TRANSPARENT_TCP_PORT, UpstreamProxy,
@@ -110,6 +110,12 @@ impl SessionError {
     }
 }
 
+/// Cached CDP gateway secret. The raw value is returned only over the gRPC socket.
+struct CdpGate {
+    raw_secret: String,
+    expires_at: Instant,
+}
+
 struct LiveSession {
     info: SessionInfo,
     handle: VmHandle,
@@ -122,6 +128,7 @@ struct LiveSession {
     screenshot_per_action: bool,
     _record_video: bool,
     human_in_control: bool,
+    cdp_gate: Option<CdpGate>,
 }
 
 /// Shared daemon core coordinating VMs, pools, profiles, gateways, and artifacts.
@@ -261,6 +268,7 @@ impl SessionManager {
                             screenshot_per_action: row.screenshot_per_action,
                             _record_video: row.record_video,
                             human_in_control: row.human_in_control,
+                            cdp_gate: None,
                         },
                     );
                     info!(session_id = %row.session_id, "reattached running microVM");
@@ -603,6 +611,7 @@ impl SessionManager {
                 screenshot_per_action: recording.screenshot_per_action,
                 _record_video: recording.video_mp4,
                 human_in_control: false,
+                cdp_gate: None,
             },
         );
         self.metrics.inc_sessions_created();
@@ -1091,18 +1100,53 @@ impl SessionManager {
     }
 
     /// Returns host-reachable CDP URLs (`BR-1`, `BR-2`).
+    ///
+    /// The URLs carry a non-interactive live-view token. The gRPC socket is the
+    /// only place that token is minted. The TCP gateway rejects CDP without it.
     pub async fn browser_info(&self, session_id: &str) -> Result<BrowserInfo, SessionError> {
         let sid = SessionId::parse(session_id)
             .map_err(|e| SessionError::InvalidArgument(e.to_string()))?;
-        let live = self.live.lock().await;
+        let mut live = self.live.lock().await;
         if !live.contains_key(session_id) {
             return Err(SessionError::NotFound(session_id.to_owned()));
         }
+        let secret = self.cdp_gate_secret(&mut live, &sid).await?;
         Ok(BrowserInfo {
-            cdp_ws_url: self.gateway.cdp_ws_url(&sid),
-            cdp_http_url: self.gateway.cdp_http_url(&sid),
+            cdp_ws_url: self.gateway.cdp_ws_url(&sid, &secret),
+            cdp_http_url: self.gateway.cdp_http_url(&sid, &secret),
             downloads_dir: "/home/agent/Downloads".to_owned(),
         })
+    }
+
+    /// Reuses the session CDP token until it is near expiry, then mints another.
+    async fn cdp_gate_secret(
+        &self,
+        live: &mut HashMap<String, LiveSession>,
+        sid: &SessionId,
+    ) -> Result<String, SessionError> {
+        let fresh = live.get(sid.as_str()).and_then(|session| {
+            session.cdp_gate.as_ref().and_then(|gate| {
+                (gate.expires_at > Instant::now() + Duration::from_secs(30))
+                    .then(|| gate.raw_secret.clone())
+            })
+        });
+        if let Some(secret) = fresh {
+            return Ok(secret);
+        }
+        let issued = self
+            .tokens
+            .issue(sid.clone(), false, MAX_VIEW_TOKEN_TTL)
+            .await
+            .map_err(SessionError::InvalidArgument)?;
+        let session = live
+            .get_mut(sid.as_str())
+            .ok_or_else(|| SessionError::NotFound(sid.as_str().to_owned()))?;
+        let secret = issued.raw_secret.clone();
+        session.cdp_gate = Some(CdpGate {
+            raw_secret: issued.raw_secret,
+            expires_at: Instant::now() + issued.ttl,
+        });
+        Ok(secret)
     }
 
     /// Restarts Chromium inside the guest without rebooting the VM (`BR-3`).
@@ -1331,6 +1375,7 @@ impl SessionManager {
             .ok_or_else(|| SessionError::NotFound(session_id.to_owned()))?;
         session.human_in_control = false;
         session.info.human_in_control = false;
+        session.cdp_gate = None;
         self.store.set_human_in_control(session_id, false)?;
         drop(live);
         self.tokens.revoke_session(session_id).await;
@@ -1653,6 +1698,7 @@ impl SessionManager {
                     screenshot_per_action: recording.screenshot_per_action,
                     _record_video: recording.video_mp4,
                     human_in_control: false,
+                    cdp_gate: None,
                 },
             );
             self.metrics.inc_sessions_created();
