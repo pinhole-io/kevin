@@ -103,7 +103,7 @@ impl X11Desktop {
 
         let pixel_count = usize::from(width) * usize::from(height);
         let mut rgb = Vec::with_capacity(pixel_count * 3);
-        for chunk in bgra.chunks_exact(4).take(pixel_count) {
+        for chunk in bgra.as_chunks::<4>().0.iter().take(pixel_count) {
             rgb.push(chunk[2]); // R
             rgb.push(chunk[1]); // G
             rgb.push(chunk[0]); // B
