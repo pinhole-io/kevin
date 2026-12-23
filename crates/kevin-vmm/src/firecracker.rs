@@ -156,15 +156,18 @@ impl FirecrackerVmm {
             .kill_on_drop(false);
         #[cfg(target_os = "linux")]
         if let Some(ref file) = ns_file {
-            use std::os::fd::AsRawFd;
-            let ns_fd = file.as_raw_fd();
-            // SAFETY: `setns` is async-signal-safe and switches only the forked child into the VM netns.
+            use std::os::fd::AsFd;
+            let ns_file = file
+                .try_clone()
+                .map_err(|err| VmmError::io(netns_path.unwrap_or(Path::new("netns")), err))?;
+            // SAFETY: `pre_exec` runs in the forked child. The inner `setns` uses safe `rustix`.
             unsafe {
                 cmd.pre_exec(move || {
-                    if libc::setns(ns_fd, libc::CLONE_NEWNET) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
+                    rustix::thread::move_into_link_name_space(
+                        ns_file.as_fd(),
+                        Some(rustix::thread::LinkNameSpaceType::Network),
+                    )
+                    .map_err(std::io::Error::from)
                 });
             }
         }
@@ -578,7 +581,7 @@ impl Vmm for FirecrackerVmm {
 
     async fn destroy(&self, handle: &VmHandle) -> Result<(), VmmError> {
         if process_alive(handle.pid) {
-            signal_process(handle.pid, libc::SIGTERM);
+            signal_process(handle.pid, rustix::process::Signal::TERM);
             for _ in 0..20 {
                 if !process_alive(handle.pid) {
                     break;
@@ -586,7 +589,7 @@ impl Vmm for FirecrackerVmm {
                 sleep(Duration::from_millis(50)).await;
             }
             if process_alive(handle.pid) {
-                signal_process(handle.pid, libc::SIGKILL);
+                signal_process(handle.pid, rustix::process::Signal::KILL);
             }
         }
         let layout = ChrootLayout {
@@ -612,20 +615,26 @@ async fn read_pid_file(path: &PathBuf) -> Result<u32, VmmError> {
 }
 
 fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
+    let Ok(raw) = i32::try_from(pid) else {
         return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
     }
-    // SAFETY: `kill(pid, 0)` performs an existence/permission probe without sending a signal.
-    let res = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    res == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-fn signal_process(pid: u32, signal: libc::c_int) {
-    if pid == 0 {
+fn signal_process(pid: u32, signal: rustix::process::Signal) {
+    let Ok(raw) = i32::try_from(pid) else {
         return;
-    }
-    // SAFETY: Sending SIGTERM/SIGKILL to a known jailed Firecracker child PID.
-    let _ = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return;
+    };
+    let _ = rustix::process::kill_process(pid, signal);
 }
 
 /// Returns true when the guest NIC should attach.

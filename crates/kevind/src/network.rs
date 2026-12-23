@@ -1116,12 +1116,13 @@ pub fn bind_listener_in_netns(
 ) -> Result<std::net::TcpListener, NetworkError> {
     let netns_path = netns_path.to_path_buf();
     std::thread::spawn(move || -> Result<std::net::TcpListener, NetworkError> {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
         let ns_file = std::fs::File::open(&netns_path)?;
-        // SAFETY: Switching only this short-lived dedicated thread into the VM's netns to bind a socket.
-        if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(NetworkError::Io(io::Error::last_os_error()));
-        }
+        rustix::thread::move_into_link_name_space(
+            ns_file.as_fd(),
+            Some(rustix::thread::LinkNameSpaceType::Network),
+        )
+        .map_err(io::Error::from)?;
         let listener = std::net::TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         Ok(listener)
@@ -1138,12 +1139,13 @@ pub fn bind_udp_in_netns(
 ) -> Result<std::net::UdpSocket, NetworkError> {
     let netns_path = netns_path.to_path_buf();
     std::thread::spawn(move || -> Result<std::net::UdpSocket, NetworkError> {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
         let ns_file = std::fs::File::open(&netns_path)?;
-        // SAFETY: Switching only this short-lived dedicated thread into the VM's netns to bind a socket.
-        if unsafe { libc::setns(ns_file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-            return Err(NetworkError::Io(io::Error::last_os_error()));
-        }
+        rustix::thread::move_into_link_name_space(
+            ns_file.as_fd(),
+            Some(rustix::thread::LinkNameSpaceType::Network),
+        )
+        .map_err(io::Error::from)?;
         let socket = std::net::UdpSocket::bind(addr)?;
         socket.set_nonblocking(true)?;
         Ok(socket)
@@ -1155,26 +1157,7 @@ pub fn bind_udp_in_netns(
 /// Extracts `SO_ORIGINAL_DST` from a netfilter-redirected IPv4 TCP socket.
 #[cfg(target_os = "linux")]
 fn original_dst_v4(stream: &TcpStream) -> Option<SocketAddrV4> {
-    use std::os::fd::AsRawFd;
-    const SO_ORIGINAL_DST: libc::c_int = 80;
-    // SAFETY: Zero-initialized `sockaddr_in` populated by `getsockopt(SOL_IP, SO_ORIGINAL_DST)`.
-    let mut addr: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    let res = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_IP,
-            SO_ORIGINAL_DST,
-            (&mut addr as *mut libc::sockaddr_in).cast(),
-            &mut len,
-        )
-    };
-    if res != 0 {
-        return None;
-    }
-    let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
-    let port = u16::from_be(addr.sin_port);
-    Some(SocketAddrV4::new(ip, port))
+    rustix::net::sockopt::ip_original_dst(stream).ok()
 }
 
 #[cfg(not(target_os = "linux"))]

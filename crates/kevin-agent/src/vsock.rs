@@ -1,10 +1,12 @@
 //! Linux `AF_VSOCK` listener, RPC dispatcher, and raw loopback TCP bridges for CDP and RFB.
 
-use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use socket2::{Domain, SockAddr, Socket, Type};
 
 use kevin_proto::frame::{decode_frame_len, decode_payload, encode_frame};
 use kevin_proto::v1::{
@@ -276,28 +278,22 @@ async fn cdp_accepting(cdp_addr: &str) -> bool {
     TcpStream::connect(cdp_addr).await.is_ok()
 }
 
-fn spawn_accept_loop<F>(listener_fd: OwnedFd, on_stream: F) -> tokio::task::JoinHandle<()>
+fn spawn_accept_loop<F>(listener: Socket, on_stream: F) -> tokio::task::JoinHandle<()>
 where
     F: Fn(UnixStream) + Send + Sync + 'static,
 {
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        use std::os::fd::AsRawFd;
-        let raw_listener = listener_fd.as_raw_fd();
         loop {
-            // SAFETY: `raw_listener` is a live bound `AF_VSOCK` stream socket owned by `listener_fd`.
-            let conn_fd =
-                unsafe { libc::accept(raw_listener, std::ptr::null_mut(), std::ptr::null_mut()) };
-            if conn_fd < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            let (conn, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    warn!("AF_VSOCK accept error: {err}");
+                    break;
                 }
-                warn!("AF_VSOCK accept error: {err}");
-                break;
-            }
-            // SAFETY: `conn_fd` is a fresh accepted stream socket descriptor.
-            let std_stream = unsafe { StdUnixStream::from_raw_fd(conn_fd) };
+            };
+            let std_stream = StdUnixStream::from(OwnedFd::from(conn));
             if std_stream.set_nonblocking(true).is_err() {
                 continue;
             }
@@ -309,68 +305,20 @@ where
     })
 }
 
-fn bind_vsock_fd(port: u32) -> io::Result<OwnedFd> {
-    // SAFETY: Standard Linux `AF_VSOCK` stream socket creation.
-    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a newly created valid file descriptor.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-
-    // SAFETY: Zero-initializing C `sockaddr_vm` before setting fields.
-    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
-    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
-    addr.svm_port = port;
-    addr.svm_cid = VMADDR_CID_ANY;
-
-    use std::os::fd::AsRawFd;
-    // SAFETY: `addr` points to a valid `sockaddr_vm` of matching size.
-    let bind_res = unsafe {
-        libc::bind(
-            owned.as_raw_fd(),
-            (&addr as *const libc::sockaddr_vm).cast(),
-            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
-        )
-    };
-    if bind_res < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: Listening on our bound `AF_VSOCK` descriptor.
-    if unsafe { libc::listen(owned.as_raw_fd(), 64) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(owned)
+fn bind_vsock_fd(port: u32) -> io::Result<Socket> {
+    let socket = Socket::new(Domain::VSOCK, Type::STREAM, None)?;
+    socket.bind(&SockAddr::vsock(VMADDR_CID_ANY, port))?;
+    socket.listen(64)?;
+    Ok(socket)
 }
 
 fn notify_host_ready(callback_port: u32) -> io::Result<()> {
-    // SAFETY: Opening a short-lived `AF_VSOCK` stream socket to host CID 2.
-    let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is freshly created.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-
-    // SAFETY: Zero-initializing `sockaddr_vm` before populating fields.
-    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
-    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
-    addr.svm_port = callback_port;
-    addr.svm_cid = VMADDR_CID_HOST;
-
-    use std::os::fd::AsRawFd;
-    // SAFETY: Valid `sockaddr_vm` passed to `connect`.
-    if unsafe {
-        libc::connect(
-            owned.as_raw_fd(),
-            (&addr as *const libc::sockaddr_vm).cast(),
-            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
-        )
-    } == 0
+    let socket = Socket::new(Domain::VSOCK, Type::STREAM, None)?;
+    if socket
+        .connect(&SockAddr::vsock(VMADDR_CID_HOST, callback_port))
+        .is_ok()
     {
-        let msg = b"READY\n";
-        // SAFETY: Writing a static byte slice to the connected socket.
-        let _ = unsafe { libc::write(owned.as_raw_fd(), msg.as_ptr().cast(), msg.len()) };
+        let _ = (&socket).write_all(b"READY\n");
     }
     Ok(())
 }

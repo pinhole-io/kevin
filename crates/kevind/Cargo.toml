@@ -28,7 +28,7 @@ hyper-util.workspace = true
 kevin-image.workspace = true
 kevin-proto.workspace = true
 kevin-vmm.workspace = true
-libc.workspace = true
+rustix = { workspace = true, features = ["net", "process", "thread"] }
 prost.workspace = true
 prost-types.workspace = true
 rusqlite.workspace = true

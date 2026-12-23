@@ -271,7 +271,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn is_running_as_root() -> bool {
     #[cfg(unix)]
     {
-        unsafe { libc::geteuid() == 0 }
+        rustix::process::geteuid().is_root()
     }
     #[cfg(not(unix))]
     {
@@ -282,7 +282,7 @@ fn is_running_as_root() -> bool {
 fn default_jailer_uid() -> u32 {
     #[cfg(unix)]
     {
-        unsafe { libc::getuid() }
+        rustix::process::getuid().as_raw()
     }
     #[cfg(not(unix))]
     {
@@ -293,7 +293,7 @@ fn default_jailer_uid() -> u32 {
 fn default_jailer_gid() -> u32 {
     #[cfg(unix)]
     {
-        unsafe { libc::getgid() }
+        rustix::process::getgid().as_raw()
     }
     #[cfg(not(unix))]
     {

@@ -21,6 +21,8 @@ image.workspace = true
 kevin-proto.workspace = true
 libc.workspace = true
 prost.workspace = true
+rustix = { workspace = true, features = ["process", "time"] }
+socket2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

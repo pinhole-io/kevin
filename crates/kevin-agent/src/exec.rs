@@ -190,8 +190,7 @@ where
 fn is_euid_root() -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: `geteuid` has no preconditions and reads process credentials.
-        unsafe { libc::geteuid() == 0 }
+        rustix::process::geteuid().is_root()
     }
     #[cfg(not(unix))]
     {
@@ -392,12 +391,11 @@ pub async fn reseed_and_sync(req: &ReseedAndSyncRequest) -> Result<(), GuestOpEr
 
     #[cfg(target_os = "linux")]
     if req.unix_time_nanos > 0 {
-        let ts = libc::timespec {
-            tv_sec: (req.unix_time_nanos / 1_000_000_000) as libc::time_t,
-            tv_nsec: (req.unix_time_nanos % 1_000_000_000) as libc::c_long,
+        let timespec = rustix::time::Timespec {
+            tv_sec: req.unix_time_nanos / 1_000_000_000,
+            tv_nsec: (req.unix_time_nanos % 1_000_000_000) as _,
         };
-        // SAFETY: `ts` is a valid initialized `libc::timespec` passed to `clock_settime`.
-        let _ = unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) };
+        let _ = rustix::time::clock_settime(rustix::time::ClockId::Realtime, timespec);
     }
 
     if !req.timezone.is_empty() {
