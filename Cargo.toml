@@ -7,7 +7,7 @@ members = [
     "crates/kevind",
     "crates/kevin-image",
 ]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
@@ -73,3 +73,17 @@ opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"
+strip = "symbols"
+overflow-checks = true

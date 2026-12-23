@@ -14,17 +14,17 @@ musl_target := "x86_64-unknown-linux-musl"
 check:
     cargo fmt --all -- --check
     # Keep expect_used/unwrap_used as workspace warns (not hard errors) so unit tests can assert.
-    cargo clippy --workspace --all-targets --all-features -- \
+    cargo clippy --locked --workspace --all-targets --all-features -- \
         -D warnings \
         -A clippy::expect_used \
         -A clippy::unwrap_used
-    cargo test --workspace
-    cargo doc --workspace --no-deps
+    cargo test --locked --workspace
+    cargo doc --locked --workspace --no-deps
 
 # Build the static musl guest agent binary for embedding into ext4 images.
 build-agent:
     rustup target add {{musl_target}}
-    cargo build --release -p kevin-agent --target {{musl_target}}
+    cargo build --locked --release -p kevin-agent --target {{musl_target}}
 
 # Build a versioned desktop rootfs ext4 image and fetch the pinned Firecracker kernel.
 # Writes under $KEVIN_DATA_DIR/images (default: ~/.local/share/kevin/images).
@@ -57,7 +57,7 @@ up-net:
     data="${KEVIN_DATA_DIR:-{{data_dir}}}"
     mkdir -p "$(dirname "${sock}")" "${data}/images"
     chmod 0700 "$(dirname "${sock}")"
-    cargo build -p kevind
+    cargo build --locked -p kevind
     if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
         kevind_bin="${CARGO_TARGET_DIR}/debug/kevind"
     else
@@ -67,7 +67,7 @@ up-net:
 
 # Run KVM hardware integration tests (requires /dev/kvm, firecracker, jailer, root).
 test-kvm:
-    cargo test --workspace -- --ignored --nocapture
+    cargo test --locked --workspace -- --ignored --nocapture
 
 # Run Week 1 Gate 0 rendering spike against a running kevind instance.
 spike sessions="10":

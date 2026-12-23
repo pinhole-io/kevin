@@ -70,7 +70,7 @@ RUN curl -fsSL -A kevin-image -o /tmp/go.tgz \
     && /usr/local/go/bin/go version
 
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o /tmp/rustup-init.sh \
-    && sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal --component rustfmt,clippy \
+    && sh /tmp/rustup-init.sh -y --default-toolchain 1.100.1 --profile minimal --component rustfmt,clippy \
     && rm /tmp/rustup-init.sh \
     && chmod -R a+rX /opt/rust \
     && /opt/rust/cargo/bin/rustc --version \
