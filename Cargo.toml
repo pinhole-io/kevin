@@ -82,7 +82,7 @@ split-debuginfo = "unpacked"
 opt-level = 1
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
 strip = "symbols"
