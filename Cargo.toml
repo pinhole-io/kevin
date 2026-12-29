@@ -59,7 +59,19 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 x11rb = { version = "0.13", default-features = false, features = ["shm", "xtest"] }
 
 [workspace.lints.clippy]
+dbg_macro = "warn"
+exit = "warn"
 expect_used = "warn"
+get_unwrap = "warn"
+indexing_slicing = "warn"
+mem_forget = "warn"
+panic = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+unimplemented = "warn"
+unwrap_in_result = "warn"
 unwrap_used = "warn"
 
 [profile.dev.package.chacha20poly1305]

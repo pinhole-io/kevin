@@ -13,11 +13,8 @@ musl_target := "x86_64-unknown-linux-musl"
 # Run fast local verification gates (no KVM or root required).
 check:
     cargo fmt --all -- --check
-    # Keep expect_used/unwrap_used as workspace warns (not hard errors) so unit tests can assert.
-    cargo clippy --locked --workspace --all-targets --all-features -- \
-        -D warnings \
-        -A clippy::expect_used \
-        -A clippy::unwrap_used
+    cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    bash scripts/check-max-lines.sh
     cargo test --locked --workspace
     cargo doc --locked --workspace --no-deps
 

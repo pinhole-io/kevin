@@ -1,0 +1,26 @@
+name: kevin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: clippy,rustfmt
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install mold
+        run: sudo apt-get update && sudo apt-get install -y mold
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: bash scripts/check-max-lines.sh
+      - run: cargo test --workspace --locked
