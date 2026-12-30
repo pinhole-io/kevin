@@ -4,6 +4,8 @@ Rust computer-use VM SDK and Firecracker host daemon.
 
 Kevin spins up, controls, and tears down microVMs running a full Linux desktop with Chromium so an agent can operate a browser or desktop the way a person does.
 
+Writing: [The guest VM for computer use should hold no secrets](https://blog.nyoung.dev/posts/the-guest-vm-should-hold-no-credentials/)
+
 ## Crates
 
 | Crate | Role |
